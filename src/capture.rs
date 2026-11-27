@@ -154,18 +154,23 @@ impl Sink {
                 // Degraded: anything still in the ring is lost too.
                 self.omitted += capped.tail.total_pushed;
             } else if capped.tail.total_pushed > 0 {
-                let omitted = capped.tail.omitted();
-                if omitted > 0 {
+                let evicted = capped.tail.omitted();
+                if evicted > 0 {
                     let marker =
-                        format!("\n--- uatu: {omitted} bytes omitted (capped capture) ---\n");
-                    self.write_file(marker.as_bytes());
+                        format!("\n--- uatu: {evicted} bytes omitted (capped capture) ---\n");
                     // marker bytes are bookkeeping, not stored content
-                    self.stored = self.stored.saturating_sub(marker.len() as u64);
+                    if self.write_file(marker.as_bytes()) {
+                        self.stored -= marker.len() as u64;
+                    }
                 }
+                let stored_before_tail = self.stored;
                 let (a, b) = capped.tail.buf.as_slices();
                 self.write_file(a);
                 self.write_file(b);
-                self.omitted += omitted;
+                // Tail bytes that did not reach the file are as lost as the
+                // ones the ring evicted.
+                let tail_stored = self.stored - stored_before_tail;
+                self.omitted += capped.tail.total_pushed - tail_stored;
             }
         }
         if let Some(f) = self.file.take() {
@@ -298,5 +303,31 @@ mod tests {
         let meta = task.join().unwrap();
         assert!(meta.reason.as_deref().unwrap().contains("cannot open"));
         assert_eq!(meta.bytes_stored, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tail_write_failure_counts_the_whole_tail_as_omitted() {
+        // /dev/full opens fine and fails every write with ENOSPC. With no head
+        // to write, the first write is the end-of-run tail flush.
+        for (tail_bytes, what) in [(10, "ring overflowed"), (1024, "ring holds everything")] {
+            let (tx, rx) = mpsc::channel();
+            let task = spawn_capture(
+                capped(0, tail_bytes),
+                PathBuf::from("/dev/full"),
+                Arc::new(Redactor::empty()),
+                rx,
+            )
+            .unwrap();
+            for i in 0..5 {
+                tx.send(format!("li{i}e\n").into_bytes()).unwrap();
+            }
+            drop(tx);
+            let meta = task.join().unwrap();
+            let reason = meta.reason.as_deref().unwrap();
+            assert!(reason.contains("capture write error"), "{what}: {reason}");
+            assert_eq!(meta.bytes_stored, 0, "{what}");
+            assert_eq!(meta.bytes_omitted, 25, "{what}");
+        }
     }
 }
