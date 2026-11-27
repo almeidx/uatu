@@ -10,31 +10,51 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::capture::{CaptureSpec, CaptureTask, spawn_capture};
+use signal_hook::iterator::Signals;
+
+use crate::capture::{Keep, spawn_capture};
+use crate::commands::{State, StateArgs};
 use crate::config::{self, CaptureMode, CliOverrides, Config, Effective};
-use crate::db::{CaptureMeta, Db, RunRow};
+use crate::db::{BUSY_TIMEOUT, CaptureMeta, Db, RunOutcome, RunStart, RunStatus};
 use crate::events::{self, Event};
 use crate::identity::{self, ExecMode};
 use crate::liveness::{self, Liveness};
 use crate::lock;
-use crate::oplog::OpLog;
 use crate::redact::Redactor;
 use crate::report::{self, DeliverCtx, Sender};
 use crate::state;
-use crate::util::now_ms;
+use crate::util::{duration_ms_i64, error, format_bytes, now_ms, parse_duration, warn};
 
+#[derive(clap::Args)]
 pub struct RunArgs {
+    /// Stable job id (default: inferred from the command line)
+    #[arg(long, value_parser = identity::parse_job_name)]
     pub name: Option<String>,
+    /// Treat the single argument after -- as a shell command string ($SHELL -c)
+    #[arg(long)]
     pub shell: bool,
-    pub config: Option<PathBuf>,
-    pub data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub state: StateArgs,
+    /// Working directory for the child
+    #[arg(long, value_name = "PATH")]
     pub cwd: Option<PathBuf>,
+    /// Add or override an environment variable (repeatable)
+    #[arg(long = "env", value_name = "K=V", value_parser = crate::util::parse_env_assignment)]
     pub env: Vec<(String, String)>,
+    /// Maximum run duration (e.g. 30m); TERM then KILL on expiry, exit 124
+    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub timeout: Option<Duration>,
+    /// TERM-to-KILL grace period (default 30s)
+    #[arg(long = "kill-grace", value_name = "DURATION", value_parser = parse_duration)]
     pub kill_grace: Option<Duration>,
+    /// Send one long-run alert if the run exceeds this duration
+    #[arg(long = "expected-duration", value_name = "DURATION", value_parser = parse_duration)]
     pub expected_duration: Option<Duration>,
+    /// The command to run (after --)
+    #[arg(last = true, required = true, value_name = "CMD")]
     pub cmd: Vec<OsString>,
 }
 
@@ -45,51 +65,55 @@ const EXIT_INTERNAL: i32 = 125;
 const EXIT_NOT_EXECUTABLE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
 
-// Opening includes forward-only migrations. A legacy queue may make a
-// migration expensive, but state maintenance must never hold the child start
-// indefinitely; the run degrades to passthrough after the normal SQLite
-// contention budget.
-const STATE_OPEN_BUDGET: Duration = Duration::from_secs(5);
-const SQLITE_BUSY_BUDGET: Duration = Duration::from_secs(5);
 const DIGEST_QUEUE_MAX_RESERVE: Duration = Duration::from_millis(250);
 
-fn warn(msg: &str) {
-    eprintln!("uatu: warning: {msg}");
+/// What this run does with the copy of the child's output.
+enum CapturePlan {
+    /// Capture mode `off`, or metadata-only.
+    Off,
+    On(Keep),
+    /// Switched off for this run; the note is recorded on both streams.
+    Disabled(String),
+}
+
+impl CapturePlan {
+    fn keep(&self) -> Option<Keep> {
+        match self {
+            CapturePlan::On(keep) => Some(*keep),
+            _ => None,
+        }
+    }
+
+    fn disabled_note(&self) -> Option<&str> {
+        match self {
+            CapturePlan::Disabled(note) => Some(note),
+            _ => None,
+        }
+    }
 }
 
 pub fn cmd_run(args: RunArgs) -> i32 {
     // ----- config (lenient: SPEC §10) -----
-    let loaded = config::load_runtime(args.config.as_deref());
-    let cfg = loaded.config.clone();
+    let loaded = config::load_runtime(args.state.config.as_deref());
+    let cfg = &loaded.config;
     if let Some(err) = &loaded.invalid {
-        warn(&format!("{err}; running local-only"));
+        warn(format_args!("{err}; running local-only"));
     }
-    for w in &loaded.warnings {
-        warn(w);
-    }
+    loaded.warnings.iter().for_each(warn);
 
     // ----- redaction (SPEC §9): invalid → metadata-only, reporters disabled -----
-    let mut redaction_invalid = loaded.redaction_invalid.clone();
-    let redactor = match Redactor::new(
-        &cfg.redaction.literals,
-        &cfg.redaction.regex,
-        &cfg.auto_secrets(),
-    ) {
-        Ok(r) => Arc::new(r),
-        Err(e) => {
-            redaction_invalid = Some(e);
-            Arc::new(Redactor::empty())
-        }
+    let (redactor, redaction_invalid) = match loaded.redactor() {
+        Ok(r) => (r, None),
+        Err(e) => (Redactor::empty(), Some(e)),
     };
+    let redactor = Arc::new(redactor);
     if let Some(e) = &redaction_invalid {
-        warn(&format!(
+        warn(format_args!(
             "invalid redaction config: {e}; running metadata-only (capture and reporters disabled)"
         ));
     }
     let metadata_only = redaction_invalid.is_some();
-    let reporters_enabled = !metadata_only && loaded.invalid.is_none();
 
-    // ----- identity (SPEC §5) -----
     let mode = if args.shell {
         ExecMode::Shell
     } else {
@@ -97,52 +121,64 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     };
     if args.shell && args.cmd.len() != 1 {
         // CLI usage error before any child starts (SPEC §3).
-        eprintln!("uatu: error: --shell requires exactly one command string after --");
+        error("--shell requires exactly one command string after --");
         return 2;
     }
+
+    // ----- identity (SPEC §5) -----
     let argv_lossy: Vec<String> = args
         .cmd
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let identity_cwd = args
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
-    let identity_cwd = identity_cwd.canonicalize().unwrap_or(identity_cwd);
-    let uid = unsafe { libc::getuid() };
-    let (job_id, inferred_basename, inferred) = match &args.name {
-        Some(name) => (name.clone(), None, false),
+    let (job_id, inferred_basename) = match &args.name {
+        Some(name) => (name.clone(), None),
         None => {
-            let (id, basename) = identity::infer_job_id(uid, &identity_cwd, mode, &argv_lossy);
-            (id, Some(basename), true)
+            let cwd = args
+                .cwd
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
+            let cwd = cwd.canonicalize().unwrap_or(cwd);
+            let uid = unsafe { libc::getuid() };
+            let (id, basename) = identity::infer_job_id(uid, &cwd, mode, &argv_lossy);
+            (id, Some(basename))
         }
     };
     let run_id = identity::new_run_id();
 
     // ----- effective settings (CLI > job > global > default) -----
-    let cli_overrides = CliOverrides {
-        cwd: args.cwd.clone(),
-        env: args.env.clone(),
-        timeout: args.timeout,
-        kill_grace: args.kill_grace,
-        expected_duration: args.expected_duration,
-    };
-    let eff = config::resolve_effective(&cfg, &job_id, &cli_overrides);
+    let eff = config::resolve_effective(
+        cfg,
+        &job_id,
+        &CliOverrides {
+            cwd: args.cwd.clone(),
+            env: args.env.clone(),
+            timeout: args.timeout,
+            kill_grace: args.kill_grace,
+            expected_duration: args.expected_duration,
+        },
+    );
 
     // ----- state (SPEC §10: failure → passthrough) -----
-    let state_dir = config::resolve_state_dir(args.data_dir.as_deref(), &cfg);
-    let opened = open_state(&state_dir, &cfg, &redactor);
-    let (paths, db, oplog) = match opened {
-        Ok(t) => t,
+    // Opening includes forward-only migrations. A legacy queue may make a
+    // migration expensive, but state maintenance must never hold the child
+    // start indefinitely; the run degrades to passthrough after the normal
+    // SQLite contention budget.
+    let state = match State::open(
+        cfg,
+        args.state.data_dir.as_deref(),
+        Arc::clone(&redactor),
+        Some(BUSY_TIMEOUT),
+    ) {
+        Ok(state) => state,
         Err(e) => {
-            warn(&format!(
+            warn(format_args!(
                 "{e}; running passthrough (no history, capture, queue, or pruning)"
             ));
-            let oplog = OpLog::disabled();
-            return run_passthrough(&args, &cfg, &eff, mode, &job_id, reporters_enabled, &oplog);
+            return run_passthrough(&args.cmd, mode, &eff);
         }
     };
+    let State { paths, db, oplog } = &state;
     for w in &loaded.warnings {
         oplog.warn("config_warning", w, &[]);
     }
@@ -158,17 +194,23 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     }
 
     // ----- storage preflight (SPEC §6) -----
-    let mut capture_enabled = !metadata_only && eff.capture_mode != CaptureMode::Off;
-    let mut preflight_note: Option<String> = None;
-    if capture_enabled
+    let mut capture = match eff.capture_mode {
+        _ if metadata_only => CapturePlan::Off,
+        CaptureMode::Off => CapturePlan::Off,
+        CaptureMode::Full => CapturePlan::On(Keep::Full),
+        CaptureMode::Capped => CapturePlan::On(Keep::Capped {
+            head_bytes: eff.capture_head_bytes,
+            tail_bytes: eff.capture_tail_bytes,
+        }),
+    };
+    if capture.keep().is_some()
         && let Some(free) = state::free_bytes(&paths.state_dir)
         && free < eff.min_free_bytes
     {
-        capture_enabled = false;
         let msg = format!(
             "free space {} below min_free_bytes {}; capture disabled for this run (metadata-only)",
-            crate::util::format_bytes(free),
-            crate::util::format_bytes(eff.min_free_bytes)
+            format_bytes(free),
+            format_bytes(eff.min_free_bytes)
         );
         warn(&msg);
         oplog.warn(
@@ -176,104 +218,68 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             &msg,
             &[("run_id", serde_json::json!(run_id))],
         );
-        preflight_note = Some("preflight: low free space".to_string());
+        capture = CapturePlan::Disabled("preflight: low free space".to_string());
     }
 
-    // ----- signal handling -----
     // Installed before the run row and the child: from the moment a run is
     // observable, SIGTERM/SIGINT/SIGHUP get the orderly TERM-then-KILL path.
-    let mut signals = install_signals();
+    let signals = install_signals();
 
     // ----- record run start (liveness identity: SPEC §6) -----
     let me = liveness::current();
     let start_ms = now_ms();
-    let argv_json = if metadata_only {
-        None
-    } else if mode == ExecMode::Direct {
-        serde_json::to_string(
-            &argv_lossy
-                .iter()
-                .map(|a| redactor.redact_str(a))
-                .collect::<Vec<_>>(),
-        )
-        .ok()
-    } else {
-        None
+    let (argv_json, shell_cmd) = match mode {
+        _ if metadata_only => (None, None),
+        ExecMode::Direct => {
+            let argv: Vec<String> = argv_lossy.iter().map(|a| redactor.redact_str(a)).collect();
+            (serde_json::to_string(&argv).ok(), None)
+        }
+        ExecMode::Shell => (None, Some(redactor.redact_str(&argv_lossy[0]))),
     };
-    let shell_cmd = if metadata_only {
-        None
-    } else if mode == ExecMode::Shell {
-        Some(redactor.redact_str(&argv_lossy[0]))
-    } else {
-        None
-    };
-    let mut env_names: Vec<String> = eff.env.keys().cloned().collect();
-    env_names.sort();
-    let row = RunRow {
-        run_id: run_id.clone(),
-        job_id: job_id.clone(),
-        job_id_inferred: inferred,
-        inferred_basename: inferred_basename.clone(),
-        mode: mode.as_str().to_string(),
-        argv_json,
-        shell_cmd,
-        cwd: eff.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-        env_names_json: serde_json::to_string(&env_names).ok(),
-        host: cfg.host_name(),
-        schedule_label: eff.schedule_label.clone(),
-        status: "active".to_string(),
+    let recorded = match db.insert_run(&RunStart {
+        run_id: &run_id,
+        job_id: &job_id,
+        job_id_inferred: inferred_basename.is_some(),
+        inferred_basename: inferred_basename.as_deref(),
+        mode: mode.as_str(),
+        argv_json: argv_json.as_deref(),
+        shell_cmd: shell_cmd.as_deref(),
+        cwd: eff.cwd.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+        env_names_json: serde_json::to_string(&eff.env.keys().collect::<Vec<_>>())
+            .ok()
+            .as_deref(),
+        host: &cfg.host_name(),
+        schedule_label: eff.schedule_label.as_deref(),
         start_ms,
-        end_ms: None,
-        end_is_detection: false,
-        exit_code: None,
-        signal_no: None,
-        timeout_fired: false,
-        interrupted_by: None,
-        start_error: None,
-        wrapper_pid: me.pid as i64,
-        wrapper_start_ticks: me.start_ticks as i64,
-        boot_id: me.boot_id.clone(),
-        child_pid: None,
-        expected_duration_ms: eff.expected_duration.map(crate::util::duration_ms_i64),
-        long_run_fired: false,
-        detached_children: false,
-        stdout: CaptureMeta::default(),
-        stderr: CaptureMeta::default(),
-        output_pruned_ms: None,
+        wrapper: &me,
+        expected_duration_ms: eff.expected_duration.map(duration_ms_i64),
+    }) {
+        Ok(()) => true,
+        Err(e) => {
+            warn(format_args!("cannot record run start: {e}"));
+            false
+        }
     };
-    let mut db_ok = true;
-    if let Err(e) = db.insert_run(&row) {
-        db_ok = false;
-        warn(&format!("cannot record run start: {e}"));
-    }
+    let mut run = Observed {
+        cfg,
+        state: &state,
+        redactor: &redactor,
+        me: &me,
+        run_id: &run_id,
+        job_id: &job_id,
+        recorded,
+        reporters_enabled: !metadata_only && loaded.invalid.is_none(),
+        long_run_implied: args.expected_duration.is_some(),
+    };
     oplog.info(
         "run_started",
         &format!("job {job_id} started"),
-        &[
-            ("run_id", serde_json::json!(run_id)),
-            ("job_id", serde_json::json!(job_id)),
-        ],
+        &run.log_ids(),
     );
 
     // ----- pre-start checks → 125 (SPEC §3) -----
-    if let Some(cwd) = &eff.cwd
-        && !cwd.is_dir()
-    {
-        let msg = format!("working directory {} does not exist", cwd.display());
-        return finish_start_failure(
-            &db,
-            &oplog,
-            &cfg,
-            &paths,
-            &me,
-            &run_id,
-            &job_id,
-            EXIT_INTERNAL,
-            &msg,
-            reporters_enabled,
-            db_ok,
-            &redactor,
-        );
+    if let Some(msg) = missing_cwd(&eff) {
+        return run.finish_start_failure(EXIT_INTERNAL, &msg);
     }
 
     // ----- spawn child in a new process group (SPEC §6) -----
@@ -286,172 +292,98 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             let note =
                 format!("cannot start output workers: {e}; output inherited, capture disabled");
             warn(&note);
-            preflight_note = Some(note);
-            capture_enabled = false;
+            capture = CapturePlan::Disabled(note);
             None
         }
     };
     let mut command = build_command(&args.cmd, mode, &eff);
-    if pumps.is_none() {
-        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    if pumps.is_some() {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
     }
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let code = match e.kind() {
-                std::io::ErrorKind::NotFound => EXIT_NOT_FOUND,
-                std::io::ErrorKind::PermissionDenied => EXIT_NOT_EXECUTABLE,
-                _ => EXIT_INTERNAL,
-            };
-            let msg = format!("cannot start command: {e}");
-            return finish_start_failure(
-                &db,
-                &oplog,
-                &cfg,
-                &paths,
-                &me,
-                &run_id,
-                &job_id,
-                code,
-                &msg,
-                reporters_enabled,
-                db_ok,
-                &redactor,
+            return run.finish_start_failure(
+                spawn_error_exit_code(&e),
+                &format!("cannot start command: {e}"),
             );
         }
     };
-    let child_pid = child.id() as i32;
-    if db_ok {
-        let _ = db.set_child_pid(&run_id, child_pid as i64);
-    }
+    run.record_child_pid(child.id());
 
     // ----- stream pumps + capture (SPEC §6) -----
     let run_dir = paths.run_output_dir(&job_id, &run_id);
-    let mut capture_dir_err: Option<String> = None;
-    if capture_enabled
+    if capture.keep().is_some()
         && (eff.capture_stdout || eff.capture_stderr)
         && let Err(e) = state::mkdir_0700_all(&run_dir)
     {
-        capture_dir_err = Some(format!("cannot create output dir: {e}"));
-        capture_enabled = false;
+        let note = format!("cannot create output dir: {e}");
+        warn(&note);
+        capture = CapturePlan::Disabled(note);
     }
-    let (out_pump, err_pump, out_capture, err_capture) = if let Some((out, err)) = pumps {
-        let (out_pump, out_capture) = start_stream(
-            out,
-            child.stdout.take().expect("stdout piped").into(),
-            capture_enabled && eff.capture_stdout,
-            &eff,
-            run_dir.join("stdout.log"),
-            &redactor,
-        );
-        let (err_pump, err_capture) = start_stream(
-            err,
-            child.stderr.take().expect("stderr piped").into(),
-            capture_enabled && eff.capture_stderr,
-            &eff,
-            run_dir.join("stderr.log"),
-            &redactor,
-        );
-        (Some(out_pump), Some(err_pump), out_capture, err_capture)
-    } else {
-        (None, None, None, None)
-    };
+    let streams = pumps.map(|(out, err)| {
+        let start = |pump, pipe: OwnedFd, wanted: bool, file: &str| {
+            let keep = capture.keep().filter(|_| wanted);
+            start_stream(pump, pipe, keep.map(|k| (k, run_dir.join(file))), &redactor)
+        };
+        (
+            start(
+                out,
+                child.stdout.take().expect("stdout piped").into(),
+                eff.capture_stdout,
+                "stdout.log",
+            ),
+            start(
+                err,
+                child.stderr.take().expect("stderr piped").into(),
+                eff.capture_stderr,
+                "stderr.log",
+            ),
+        )
+    });
 
-    // ----- supervise (timeout, long-run, interruption) -----
-    let started = Instant::now();
-    let timeout_at = eff.timeout.map(|t| started + t);
-    let mut long_run_at = eff.expected_duration.map(|d| started + d);
-    let mut timeout_fired = false;
-    let mut interrupted_by: Option<&'static str> = None;
-    let mut long_run_thread: Option<std::thread::JoinHandle<()>> = None;
+    let mut long_run_thread: Option<JoinHandle<()>> = None;
     let mut long_run_deferred = false;
+    let supervised = supervise(&mut child, signals, &eff, || match run.fire_long_run() {
+        Ok(task) => long_run_thread = task,
+        Err(e) => {
+            warn(format_args!(
+                "cannot start long-run reporter: {e}; notifications will be queued after the child exits"
+            ));
+            long_run_deferred = true;
+        }
+    });
 
-    let exit_status: ExitStatus = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {}
-            Err(e) => {
-                warn(&format!("waitpid failed: {e}"));
-            }
-        }
-        // Interruption of the wrapper itself (SPEC §3): TERM-then-KILL the
-        // group, record the child's real result, enqueue-only, exit promptly.
-        if let Some(sig) = wait_for_signal(&mut signals) {
-            interrupted_by = Some(signal_name(sig));
-            let status = term_then_kill(&mut child, child_pid, eff.kill_grace);
-            break status;
-        }
-        if let Some(t) = timeout_at
-            && Instant::now() >= t
-            && !timeout_fired
-        {
-            timeout_fired = true;
-            let status = term_then_kill(&mut child, child_pid, eff.kill_grace);
-            break status;
-        }
-        if let Some(t) = long_run_at
-            && Instant::now() >= t
-        {
-            long_run_at = None; // once per run (SPEC §6)
-            match fire_long_run(
-                &paths.db,
-                &cfg,
-                &run_id,
-                &job_id,
-                &redactor,
-                reporters_enabled,
-                eff.expected_from_cli,
-                &oplog,
-                db_ok,
-            ) {
-                Ok(task) => long_run_thread = task,
-                Err(e) => {
-                    warn(&format!(
-                        "cannot start long-run reporter: {e}; notifications will be queued after the child exits"
-                    ));
-                    long_run_deferred = true;
-                }
-            }
-            if db_ok {
-                let _ = db.set_long_run_fired(&run_id);
-            }
-        }
-    };
-
-    drop(signals);
-
-    // ----- drain pumps -----
     // EOF arrives immediately unless a detached child holds the pipe open;
     // in that case stop draining after a short grace (SPEC §6: detached
     // children are ignored, noted in metadata when detectable).
-    let detached = if let (Some(out_pump), Some(err_pump)) = (out_pump, err_pump) {
-        let drain_deadline = Instant::now() + Duration::from_secs(2);
-        while !(out_pump.is_finished() && err_pump.is_finished()) && Instant::now() < drain_deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
+    let (detached, mut stdout_meta, mut stderr_meta) = match streams {
+        Some(((out_pump, out_capture), (err_pump, err_capture))) => {
+            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            while !(out_pump.is_finished() && err_pump.is_finished())
+                && Instant::now() < drain_deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            stop.store(true, Ordering::SeqCst);
+            let out_eof = out_pump.join().unwrap_or(false);
+            let err_eof = err_pump.join().unwrap_or(false);
+            (
+                !out_eof || !err_eof,
+                join_capture(out_capture),
+                join_capture(err_capture),
+            )
         }
-        stop.store(true, Ordering::SeqCst);
-        let out_eof = out_pump.join().unwrap_or(false);
-        let err_eof = err_pump.join().unwrap_or(false);
-        !out_eof || !err_eof
-    } else {
-        false
+        None => (false, CaptureMeta::default(), CaptureMeta::default()),
     };
-    let mut stdout_meta = join_capture(out_capture);
-    let mut stderr_meta = join_capture(err_capture);
-    if let Some(e) = &capture_dir_err {
-        stdout_meta.reason.get_or_insert_with(|| e.clone());
-        stderr_meta.reason.get_or_insert_with(|| e.clone());
-        warn(e);
-    }
-    if let Some(n) = &preflight_note {
-        stdout_meta.reason.get_or_insert_with(|| n.clone());
-        stderr_meta.reason.get_or_insert_with(|| n.clone());
-    }
-    for (stream, meta) in [("stdout", &stdout_meta), ("stderr", &stderr_meta)] {
+    let capture_note = capture.disabled_note();
+    for (stream, meta) in [("stdout", &mut stdout_meta), ("stderr", &mut stderr_meta)] {
+        if let Some(note) = capture_note {
+            meta.reason.get_or_insert_with(|| note.to_string());
+        }
         if let Some(reason) = &meta.reason {
-            if preflight_note.is_none() && capture_dir_err.is_none() {
-                warn(&format!("capture degraded ({stream}): {reason}"));
+            if capture_note.is_none() {
+                warn(format_args!("capture degraded ({stream}): {reason}"));
             }
             oplog.warn(
                 "capture_degraded",
@@ -461,76 +393,56 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         }
     }
 
-    // ----- compute status + exit code (SPEC §3, §7) -----
-    let (status_str, exit_code, signal_no, wrapper_exit) =
-        classify_exit(&exit_status, timeout_fired);
-
-    // ----- final record -----
+    // ----- final record (SPEC §3, §7) -----
+    let exit = classify_exit(&supervised.status, supervised.timeout_fired);
     let end_ms = now_ms();
-    if db_ok
-        && let Err(e) = db.finish_run(
-            &run_id,
-            status_str,
-            end_ms,
-            exit_code,
-            signal_no,
-            timeout_fired,
-            interrupted_by,
-            None,
-            detached,
-            &stdout_meta,
-            &stderr_meta,
-        )
-    {
-        warn(&format!("cannot record run result: {e}"));
-        db_ok = false;
-    }
+    run.finish(&RunOutcome {
+        status: exit.status,
+        end_ms,
+        exit_code: exit.exit_code,
+        signal_no: exit.signal_no,
+        timeout_fired: supervised.timeout_fired,
+        interrupted_by: supervised.interrupted_by,
+        start_error: None,
+        detached_children: detached,
+        stdout: &stdout_meta,
+        stderr: &stderr_meta,
+    });
+    let [run_id_field, job_id_field] = run.log_ids();
     oplog.info(
         "run_finished",
-        &format!("job {job_id} finished: {status_str}"),
+        &format!("job {job_id} finished: {}", exit.status),
         &[
-            ("run_id", serde_json::json!(run_id)),
-            ("job_id", serde_json::json!(job_id)),
-            ("status", serde_json::json!(status_str)),
-            ("exit_code", serde_json::json!(exit_code)),
+            run_id_field,
+            job_id_field,
+            ("status", serde_json::json!(exit.status.as_str())),
+            ("exit_code", serde_json::json!(exit.exit_code)),
         ],
     );
 
     // ----- events + bounded delivery (SPEC §8) -----
-    if reporters_enabled && db_ok {
-        let mut events_to_send: Vec<Event> = Vec::new();
-        match status_str {
-            "success" => {
-                events_to_send.push(Event::Success);
-                if let Ok(Some(prev)) = db.last_terminal_status_before(&job_id, start_ms, &run_id)
-                    && matches!(
-                        prev.as_str(),
-                        "failure" | "timeout" | "stale" | "start_failed"
-                    )
-                {
-                    events_to_send.push(Event::Recovery);
-                }
+    if run.can_report() {
+        let mut events_to_send = if exit.status == RunStatus::Success {
+            let recovered = db
+                .last_terminal_status_before(&job_id, start_ms, &run_id)
+                .ok()
+                .flatten()
+                .is_some_and(|previous| previous != RunStatus::Success);
+            if recovered {
+                vec![Event::Success, Event::Recovery]
+            } else {
+                vec![Event::Success]
             }
-            "failure" | "timeout" => events_to_send.push(Event::Failure),
-            _ => {}
-        }
+        } else {
+            vec![Event::Failure]
+        };
         if long_run_deferred {
             events_to_send.push(Event::LongRun);
         }
-        deliver_run_events(
-            &db,
-            &cfg,
-            &oplog,
-            &paths,
-            &me,
-            &run_id,
-            &job_id,
-            &events_to_send,
-            eff.expected_from_cli,
-            interrupted_by.is_some() || long_run_deferred,
-            end_ms,
-            &redactor,
-        );
+        // Interrupted wrappers and unavailable reporter workers enqueue
+        // without sending (SPEC §3).
+        let enqueue_only = supervised.interrupted_by.is_some() || long_run_deferred;
+        run.deliver_events(&events_to_send, enqueue_only, end_ms);
     }
 
     // Collect a completed long_run sender without waiting past the child path.
@@ -542,91 +454,45 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         let _ = t.join();
     }
 
-    wrapper_exit
+    exit.wrapper_exit
 }
 
-fn open_state(
-    state_dir: &std::path::Path,
-    cfg: &Config,
-    redactor: &Arc<Redactor>,
-) -> Result<(state::Paths, Db, OpLog), String> {
-    let paths = state::prepare(state_dir)
-        .map_err(|e| format!("cannot prepare state dir {}: {e}", state_dir.display()))?;
-    let oplog = OpLog::new(
-        config::resolve_log_path(cfg, &paths.state_dir),
-        config::log_max_bytes(cfg),
-        Arc::clone(redactor),
-    );
-    let db = Db::open_bounded(&paths.db, STATE_OPEN_BUDGET).map_err(|e| {
-        oplog.error("state_unavailable", &e.to_string(), &[]);
-        format!("cannot open state database: {e}")
-    })?;
-    Ok((paths, db, oplog))
-}
-
-/// State unavailable: still run the child faithfully (SPEC §10). Reporters
-/// attempt synchronously when possible; failures are logged, never queued.
-fn run_passthrough(
-    args: &RunArgs,
-    cfg: &Config,
-    eff: &Effective,
-    mode: ExecMode,
-    job_id: &str,
-    reporters_enabled: bool,
-    _oplog: &OpLog,
-) -> i32 {
-    if let Some(cwd) = &eff.cwd
-        && !cwd.is_dir()
-    {
-        eprintln!(
-            "uatu: error: working directory {} does not exist",
-            cwd.display()
-        );
+/// State unavailable: still run the child faithfully (SPEC §10), observing
+/// nothing.
+fn run_passthrough(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> i32 {
+    if let Some(msg) = missing_cwd(eff) {
+        error(msg);
         return EXIT_INTERNAL;
     }
-    let mut signals = install_signals();
-
-    let mut command = build_command(&args.cmd, mode, eff);
-    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    let mut child = match command.spawn() {
+    let signals = install_signals();
+    let mut child = match build_command(cmd, mode, eff).spawn() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("uatu: error: cannot start command: {e}");
-            return match e.kind() {
-                std::io::ErrorKind::NotFound => EXIT_NOT_FOUND,
-                std::io::ErrorKind::PermissionDenied => EXIT_NOT_EXECUTABLE,
-                _ => EXIT_INTERNAL,
-            };
+            error(format_args!("cannot start command: {e}"));
+            return spawn_error_exit_code(&e);
         }
     };
-    let child_pid = child.id() as i32;
-
-    let started = Instant::now();
-    let timeout_at = eff.timeout.map(|t| started + t);
-    let mut timeout_fired = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {}
-            Err(_) => {}
-        }
-        if wait_for_signal(&mut signals).is_some() {
-            break term_then_kill(&mut child, child_pid, eff.kill_grace);
-        }
-        if let Some(t) = timeout_at
-            && Instant::now() >= t
-            && !timeout_fired
-        {
-            timeout_fired = true;
-            break term_then_kill(&mut child, child_pid, eff.kill_grace);
-        }
-    };
-    drop(signals);
-    let (status_str, _, _, wrapper_exit) = classify_exit(&status, timeout_fired);
-    let _ = (cfg, job_id, reporters_enabled, status_str);
-    wrapper_exit
+    let supervised = supervise(&mut child, signals, eff, || {});
+    classify_exit(&supervised.status, supervised.timeout_fired).wrapper_exit
 }
 
+fn missing_cwd(eff: &Effective) -> Option<String> {
+    let cwd = eff.cwd.as_ref().filter(|cwd| !cwd.is_dir())?;
+    Some(format!(
+        "working directory {} does not exist",
+        cwd.display()
+    ))
+}
+
+fn spawn_error_exit_code(e: &std::io::Error) -> i32 {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => EXIT_NOT_FOUND,
+        std::io::ErrorKind::PermissionDenied => EXIT_NOT_EXECUTABLE,
+        _ => EXIT_INTERNAL,
+    }
+}
+
+/// The child's command with inherited stdio, in its own process group.
 fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     let mut command = match mode {
         ExecMode::Shell => {
@@ -647,32 +513,21 @@ fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     if let Some(cwd) = &eff.cwd {
         command.current_dir(cwd);
     }
-    for (k, v) in &eff.env {
-        command.env(k, v); // only adds/overrides; the rest is inherited untouched
-    }
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    command.process_group(0); // new process group for signal fanout (SPEC §6)
+    // Only adds/overrides; the rest of the environment is inherited untouched.
+    command.envs(&eff.env);
+    command.process_group(0); // signal fanout to the whole job (SPEC §6)
     command
 }
 
-fn install_signals() -> Option<signal_hook::iterator::Signals> {
+fn install_signals() -> Option<Signals> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    match signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP]) {
+    match Signals::new([SIGTERM, SIGINT, SIGHUP]) {
         Ok(signals) => Some(signals),
         Err(e) => {
-            warn(&format!("cannot install signal handlers: {e}"));
+            warn(format_args!("cannot install signal handlers: {e}"));
             None
         }
     }
-}
-
-fn wait_for_signal(signals: &mut Option<signal_hook::iterator::Signals>) -> Option<i32> {
-    // Poll on the supervisor's existing cadence, without a forwarding worker.
-    // Sleeping also bounds CPU use when installing the handlers failed.
-    std::thread::sleep(Duration::from_millis(50));
-    signals
-        .as_mut()
-        .and_then(|signals| signals.pending().next())
 }
 
 fn signal_name(sig: i32) -> &'static str {
@@ -681,6 +536,58 @@ fn signal_name(sig: i32) -> &'static str {
         libc::SIGINT => "SIGINT",
         libc::SIGHUP => "SIGHUP",
         _ => "signal",
+    }
+}
+
+struct Supervised {
+    status: ExitStatus,
+    timeout_fired: bool,
+    /// The signal that interrupted the wrapper itself, if one ended the run.
+    interrupted_by: Option<&'static str>,
+}
+
+/// Wait for the child. The configured timeout and an interruption of the
+/// wrapper itself (SPEC §3) both end the run by TERM-then-KILL of its
+/// process group. `on_long_run` fires once if the expected duration passes
+/// first (SPEC §6).
+fn supervise(
+    child: &mut Child,
+    mut signals: Option<Signals>,
+    eff: &Effective,
+    mut on_long_run: impl FnMut(),
+) -> Supervised {
+    let pgid = child.id() as i32;
+    let started = Instant::now();
+    let timeout_at = eff.timeout.map(|t| started + t);
+    let mut long_run_at = eff.expected_duration.map(|d| started + d);
+    let mut timeout_fired = false;
+    let mut interrupted_by = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => warn(format_args!("waitpid failed: {e}")),
+        }
+        // Poll on one cadence, without a signal-forwarding worker. Sleeping
+        // also bounds CPU use when installing the handlers failed.
+        std::thread::sleep(Duration::from_millis(50));
+        if let Some(sig) = signals.as_mut().and_then(|s| s.pending().next()) {
+            interrupted_by = Some(signal_name(sig));
+            break term_then_kill(child, pgid, eff.kill_grace);
+        }
+        if timeout_at.is_some_and(|t| Instant::now() >= t) {
+            timeout_fired = true;
+            break term_then_kill(child, pgid, eff.kill_grace);
+        }
+        if long_run_at.is_some_and(|t| Instant::now() >= t) {
+            long_run_at = None;
+            on_long_run();
+        }
+    };
+    Supervised {
+        status,
+        timeout_fired,
+        interrupted_by,
     }
 }
 
@@ -707,24 +614,48 @@ fn term_then_kill(child: &mut Child, pgid: i32, grace: Duration) -> ExitStatus {
         .unwrap_or_else(|_| ExitStatus::from_raw(libc::SIGKILL))
 }
 
-fn classify_exit(
-    status: &ExitStatus,
-    timeout_fired: bool,
-) -> (&'static str, Option<i64>, Option<i64>, i32) {
-    if timeout_fired {
-        // Timeout always wins: status `timeout`, exit 124 (SPEC §3, §7).
-        let signal_no = status.signal().map(|s| s as i64);
-        return ("timeout", Some(124), signal_no, EXIT_TIMEOUT);
-    }
-    if let Some(sig) = status.signal() {
-        return ("failure", None, Some(sig as i64), 128 + sig);
-    }
-    let code = status.code().unwrap_or(EXIT_INTERNAL);
-    let status_str = if code == 0 { "success" } else { "failure" };
-    (status_str, Some(code as i64), None, code)
+struct Exit {
+    status: RunStatus,
+    exit_code: Option<i64>,
+    signal_no: Option<i64>,
+    /// What `uatu run` itself exits with.
+    wrapper_exit: i32,
 }
 
-type PumpHandle = std::thread::JoinHandle<bool>;
+fn classify_exit(status: &ExitStatus, timeout_fired: bool) -> Exit {
+    let signal = status.signal();
+    let signal_no = signal.map(i64::from);
+    if timeout_fired {
+        // Timeout always wins: status `timeout`, exit 124 (SPEC §3, §7).
+        return Exit {
+            status: RunStatus::Timeout,
+            exit_code: Some(i64::from(EXIT_TIMEOUT)),
+            signal_no,
+            wrapper_exit: EXIT_TIMEOUT,
+        };
+    }
+    if let Some(sig) = signal {
+        return Exit {
+            status: RunStatus::Failure,
+            exit_code: None,
+            signal_no,
+            wrapper_exit: 128 + sig,
+        };
+    }
+    let code = status.code().unwrap_or(EXIT_INTERNAL);
+    Exit {
+        status: if code == 0 {
+            RunStatus::Success
+        } else {
+            RunStatus::Failure
+        },
+        exit_code: Some(i64::from(code)),
+        signal_no: None,
+        wrapper_exit: code,
+    }
+}
+
+type PumpHandle = JoinHandle<bool>;
 
 struct PumpInput {
     pipe: OwnedFd,
@@ -775,50 +706,40 @@ fn reserve_pumps(stop: &Arc<AtomicBool>) -> std::io::Result<(ReservedPump, Reser
 }
 
 struct StreamCapture {
-    task: std::io::Result<CaptureTask>,
+    task: std::io::Result<JoinHandle<CaptureMeta>>,
     raw_total: Arc<AtomicU64>,
 }
 
+/// Start pumping one child pipe to the wrapper's own fd, capturing a copy to
+/// the given file when `capture` is set.
 fn start_stream(
     reserved: ReservedPump,
     pipe: OwnedFd,
-    capture: bool,
-    eff: &Effective,
-    capture_path: PathBuf,
+    capture: Option<(Keep, PathBuf)>,
     redactor: &Arc<Redactor>,
 ) -> (PumpHandle, Option<StreamCapture>) {
     set_nonblocking(pipe.as_raw_fd());
     let raw_total = Arc::new(AtomicU64::new(0));
-    let (tx, capture_task) = if capture {
-        let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let task = spawn_capture(
-            CaptureSpec {
-                mode: eff.capture_mode,
-                head_bytes: eff.capture_head_bytes,
-                tail_bytes: eff.capture_tail_bytes,
-                path: capture_path,
-            },
-            Arc::clone(redactor),
-            rx,
-            Arc::clone(&raw_total),
-        );
-        let tx = task.is_ok().then_some(tx);
-        (
-            tx,
-            Some(StreamCapture {
-                task,
-                raw_total: Arc::clone(&raw_total),
-            }),
-        )
-    } else {
-        (None, None)
+    let (capture_tx, capture) = match capture {
+        Some((keep, path)) => {
+            let (tx, rx) = mpsc::channel::<Vec<u8>>();
+            let task = spawn_capture(keep, path, Arc::clone(redactor), rx);
+            (
+                task.is_ok().then_some(tx),
+                Some(StreamCapture {
+                    task,
+                    raw_total: Arc::clone(&raw_total),
+                }),
+            )
+        }
+        None => (None, None),
     };
     let handle = reserved.start(PumpInput {
         pipe,
-        capture_tx: tx,
+        capture_tx,
         raw_total,
     });
-    (handle, capture_task)
+    (handle, capture)
 }
 
 fn join_capture(capture: Option<StreamCapture>) -> CaptureMeta {
@@ -827,7 +748,7 @@ fn join_capture(capture: Option<StreamCapture>) -> CaptureMeta {
     };
     let bytes_total = capture.raw_total.load(Ordering::SeqCst);
     let mut meta = match capture.task {
-        Ok(task) => task.handle.join().unwrap_or_default(),
+        Ok(task) => task.join().unwrap_or_default(),
         Err(e) => CaptureMeta {
             bytes_omitted: bytes_total,
             reason: Some(format!("cannot start capture worker: {e}")),
@@ -925,393 +846,272 @@ fn write_all_fd(fd: i32, mut data: &[u8]) -> bool {
     true
 }
 
-/// Long-run alert (SPEC §6): fires once, mid-run, off the supervisor thread
-/// so kill semantics stay timing-independent. Uses its own DB connection.
-#[allow(clippy::too_many_arguments)]
-fn fire_long_run(
-    db_path: &std::path::Path,
-    cfg: &Config,
-    run_id: &str,
-    job_id: &str,
-    redactor: &Arc<Redactor>,
+/// One run that has a state directory to be recorded in: what its
+/// bookkeeping and reporting steps share.
+struct Observed<'a> {
+    cfg: &'a Config,
+    state: &'a State,
+    redactor: &'a Arc<Redactor>,
+    me: &'a Liveness,
+    run_id: &'a str,
+    job_id: &'a str,
+    /// Whether the run row exists and is current. Once a write to it fails,
+    /// nothing that depends on the row (events, deliveries) is attempted.
+    recorded: bool,
+    /// False in metadata-only mode and under an unusable config file.
     reporters_enabled: bool,
-    expected_from_cli: bool,
-    oplog: &OpLog,
-    db_ok: bool,
-) -> std::io::Result<Option<std::thread::JoinHandle<()>>> {
-    oplog.warn(
-        "long_run_detected",
-        &format!("job {job_id} exceeded its expected duration"),
-        &[("run_id", serde_json::json!(run_id))],
-    );
-    if !reporters_enabled || !db_ok {
-        return Ok(None);
-    }
-    let reporters = events::reporters_for_event(cfg, job_id, Event::LongRun, expected_from_cli);
-    if reporters.is_empty() {
-        return Ok(None);
-    }
-    let db_path = db_path.to_path_buf();
-    let cfg = cfg.clone();
-    let run_id = run_id.to_string();
-    let job_id = job_id.to_string();
-    let oplog = oplog.clone();
-    let redactor = Arc::clone(redactor);
-    crate::worker::spawn("uatu-long-run", move || {
-        let Ok(db) = Db::open(&db_path) else { return };
-        let me = liveness::current();
-        let now = now_ms();
-        let mut ids = Vec::new();
-        for reporter in &reporters {
-            if let Ok(id) = db.insert_delivery(
-                &run_id,
-                &job_id,
-                Event::LongRun.as_str(),
-                reporter,
-                "sending",
-                now,
-                None,
-                Some(&me),
-            ) {
-                ids.push(id);
-            }
-        }
-        let Ok(sender) = Sender::new() else {
-            for id in ids {
-                let _ = db.delivery_requeue(id, now);
-            }
-            return;
-        };
-        let ctx = DeliverCtx {
-            db: &db,
-            cfg: &cfg,
-            oplog: &oplog,
-            sender: &sender,
-            host: cfg.host_name(),
-            redactor: redactor.as_ref(),
-        };
-        for id in ids {
-            if let Ok(Some(row)) = db.get_delivery(id) {
-                report::deliver_row(&ctx, &row, report::per_reporter_budget());
-            }
-        }
-    })
-    .map(Some)
+    /// `--expected-duration` on the command line asks for the long_run alert
+    /// even when the job's events do not list it (SPEC §3).
+    long_run_implied: bool,
 }
 
-/// Queue and synchronously attempt this run's immediate events first, then
-/// queue its digest membership and opportunistically flush already-queued
-/// deliveries within the shared post-child budget (SPEC §3, §8). Reconcile
-/// and retention work stays in inspection/maintenance commands, where it
-/// cannot delay a completed cron job.
-#[allow(clippy::too_many_arguments)]
-fn deliver_run_events(
-    db: &Db,
-    cfg: &Config,
-    oplog: &OpLog,
-    paths: &state::Paths,
-    me: &Liveness,
-    run_id: &str,
-    job_id: &str,
-    events_to_send: &[Event],
-    expected_from_cli: bool,
-    enqueue_only: bool,
-    digest_event_ms: i64,
-    redactor: &Arc<Redactor>,
-) {
-    let overall_budget = report::overall_budget();
-    let overall_deadline = Instant::now() + overall_budget;
-    let digest_targeted = config::digest_period(cfg, job_id) != config::DigestPeriod::Off
-        && !events::reporters_for_digest(cfg, job_id).is_empty();
-    // Immediate network attempts stay first, but cannot consume the final
-    // sliver needed to durably batch this execution into its digest cohort.
-    // With the production budget this reserves 250ms; smaller test budgets
-    // reserve 10% so immediate alerts retain 90% of the cap.
-    let digest_reserve = if digest_targeted {
-        Duration::from_millis(
-            ((overall_budget.as_millis() / 10).min(DIGEST_QUEUE_MAX_RESERVE.as_millis())) as u64,
-        )
-    } else {
-        Duration::ZERO
-    };
-    let immediate_deadline = overall_deadline
-        .checked_sub(digest_reserve)
-        .unwrap_or(overall_deadline);
-    let now = now_ms();
-    let mut own_rows: Vec<i64> = Vec::new();
+impl Observed<'_> {
+    fn log_ids(&self) -> [(&'static str, serde_json::Value); 2] {
+        [
+            ("run_id", serde_json::json!(self.run_id)),
+            ("job_id", serde_json::json!(self.job_id)),
+        ]
+    }
 
-    'immediate: for event in events_to_send {
-        for reporter in events::reporters_for_event(cfg, job_id, *event, expected_from_cli) {
-            let remaining = overall_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                let msg = "post-child budget exhausted before all immediate alerts were queued";
-                warn(msg);
-                oplog.warn(
-                    "delivery_queue_failed",
-                    msg,
-                    &[
-                        ("run_id", serde_json::json!(run_id)),
-                        ("job_id", serde_json::json!(job_id)),
-                    ],
-                );
-                break 'immediate;
-            }
-            // A busy SQLite writer must not consume more than the remaining
-            // post-child budget. Restore the normal timeout after insertion.
-            if let Err(e) = db.conn.busy_timeout(remaining.min(SQLITE_BUSY_BUDGET)) {
-                let msg = format!("cannot bound immediate-alert queue write: {e}");
-                warn(&msg);
-                oplog.warn("delivery_queue_failed", &msg, &[]);
-                break 'immediate;
-            }
-            // Interrupted wrappers and unavailable reporter workers enqueue
-            // without sending (SPEC §3).
-            let (state, next, owner) = if enqueue_only {
-                ("queued", Some(now), None)
-            } else {
-                ("sending", None, Some(me))
+    fn record_child_pid(&self, pid: u32) {
+        if self.recorded {
+            let _ = self.state.db.set_child_pid(self.run_id, i64::from(pid));
+        }
+    }
+
+    /// Events and deliveries hang off the run row and need a usable config.
+    fn can_report(&self) -> bool {
+        self.reporters_enabled && self.recorded
+    }
+
+    fn reporters_for(&self, event: Event) -> Vec<String> {
+        if event == Event::LongRun && self.long_run_implied {
+            events::reporters_accepting(self.cfg, self.job_id, event)
+        } else {
+            events::reporters_for_event(self.cfg, self.job_id, event)
+        }
+    }
+
+    fn finish(&mut self, outcome: &RunOutcome<'_>) {
+        if !self.recorded {
+            return;
+        }
+        if let Err(e) = self.state.db.finish_run(self.run_id, outcome) {
+            let what = match outcome.status {
+                RunStatus::StartFailed => "start failure",
+                _ => "run result",
             };
-            match db.insert_delivery(
-                run_id,
-                job_id,
-                event.as_str(),
-                &reporter,
-                state,
-                now,
-                next,
-                owner,
-            ) {
-                Ok(id) if !enqueue_only => own_rows.push(id),
-                Ok(_) => {}
-                Err(e) => {
-                    let msg = format!("cannot queue immediate alert via {reporter}: {e}");
-                    warn(&msg);
-                    oplog.warn(
-                        "delivery_queue_failed",
-                        &msg,
-                        &[
-                            ("run_id", serde_json::json!(run_id)),
-                            ("job_id", serde_json::json!(job_id)),
-                        ],
+            warn(format_args!("cannot record {what}: {e}"));
+            self.recorded = false;
+        }
+    }
+
+    /// The child never started: record it and report it as a failure event
+    /// with start detail (SPEC §8). Returns the reserved exit code.
+    fn finish_start_failure(&mut self, code: i32, msg: &str) -> i32 {
+        error(msg);
+        self.state
+            .oplog
+            .error("child_start_failed", msg, &self.log_ids());
+        let end_ms = now_ms();
+        let no_output = CaptureMeta::default();
+        self.finish(&RunOutcome {
+            status: RunStatus::StartFailed,
+            end_ms,
+            exit_code: Some(i64::from(code)),
+            signal_no: None,
+            timeout_fired: false,
+            interrupted_by: None,
+            start_error: Some(msg),
+            detached_children: false,
+            stdout: &no_output,
+            stderr: &no_output,
+        });
+        self.deliver_events(&[Event::Failure], false, end_ms);
+        code
+    }
+
+    /// Long-run alert (SPEC §6): fires once, mid-run, off the supervisor
+    /// thread so kill semantics stay timing-independent. The run row is
+    /// marked whether or not anything is sent. The worker uses its own DB
+    /// connection. `Err` means the worker could not be started.
+    fn fire_long_run(&self) -> std::io::Result<Option<JoinHandle<()>>> {
+        let State { paths, oplog, .. } = self.state;
+        oplog.warn(
+            "long_run_detected",
+            &format!("job {} exceeded its expected duration", self.job_id),
+            &[("run_id", serde_json::json!(self.run_id))],
+        );
+        if self.recorded {
+            let _ = self.state.db.set_long_run_fired(self.run_id);
+        }
+        if !self.can_report() {
+            return Ok(None);
+        }
+        let reporters = self.reporters_for(Event::LongRun);
+        if reporters.is_empty() {
+            return Ok(None);
+        }
+        let db_path = paths.db.clone();
+        let cfg = self.cfg.clone();
+        let run_id = self.run_id.to_string();
+        let job_id = self.job_id.to_string();
+        let oplog = oplog.clone();
+        let redactor = Arc::clone(self.redactor);
+        crate::worker::spawn("uatu-long-run", move || {
+            let Ok(db) = Db::open(&db_path, None) else {
+                return;
+            };
+            let me = liveness::current();
+            let now = now_ms();
+            let rows: Vec<_> = reporters
+                .iter()
+                .filter_map(|reporter| {
+                    db.insert_claimed_delivery(
+                        &run_id,
+                        &job_id,
+                        Event::LongRun.as_str(),
+                        reporter,
+                        now,
+                        &me,
+                    )
+                    .ok()
+                })
+                .collect();
+            let sender = Sender::new().ok();
+            let ctx = sender
+                .as_ref()
+                .map(|sender| DeliverCtx::new(&db, &cfg, &oplog, sender, &redactor));
+            report::deliver_claimed(&db, ctx.as_ref(), &rows, None);
+        })
+        .map(Some)
+    }
+
+    /// Queue and synchronously attempt this run's immediate events first,
+    /// then queue its digest membership and opportunistically flush
+    /// already-queued deliveries, all within the shared post-child budget
+    /// (SPEC §3, §8). With `enqueue_only`, nothing is sent. Reconcile and
+    /// retention stay in inspection/maintenance commands: both can scan
+    /// unbounded local state and must not delay a completed cron job.
+    fn deliver_events(&self, events_to_send: &[Event], enqueue_only: bool, digest_event_ms: i64) {
+        if !self.can_report() {
+            return;
+        }
+        let State { paths, db, oplog } = self.state;
+        let overall_budget = report::overall_budget();
+        let overall_deadline = Instant::now() + overall_budget;
+        // Immediate network attempts stay first, but cannot consume the final
+        // sliver needed to durably batch this execution into its digest cohort.
+        // With the production budget this reserves 250ms; smaller test budgets
+        // reserve 10% so immediate alerts retain 90% of the cap.
+        let digest_reporters = events::digest_reporters(self.cfg, self.job_id);
+        let digest_reserve = if !digest_reporters.is_empty() {
+            (overall_budget / 10).min(DIGEST_QUEUE_MAX_RESERVE)
+        } else {
+            Duration::ZERO
+        };
+        let immediate_deadline = overall_deadline
+            .checked_sub(digest_reserve)
+            .unwrap_or(overall_deadline);
+        let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
+        let queue_failed = |msg: &str| {
+            warn(msg);
+            oplog.warn("delivery_queue_failed", msg, &self.log_ids());
+        };
+        let now = now_ms();
+        let mut claimed = Vec::new();
+
+        'immediate: for event in events_to_send {
+            for reporter in self.reporters_for(*event) {
+                if remaining(overall_deadline).is_zero() {
+                    queue_failed(
+                        "post-child budget exhausted before all immediate alerts were queued",
                     );
+                    break 'immediate;
+                }
+                let inserted = db.with_deadline(Some(overall_deadline), || {
+                    let (run_id, job_id, event) = (self.run_id, self.job_id, event.as_str());
+                    if enqueue_only {
+                        db.enqueue_delivery(run_id, job_id, event, &reporter, now)
+                            .map(|_| None)
+                    } else {
+                        db.insert_claimed_delivery(run_id, job_id, event, &reporter, now, self.me)
+                            .map(Some)
+                    }
+                });
+                match inserted {
+                    Ok(row) => claimed.extend(row),
+                    Err(e) => {
+                        queue_failed(&format!("cannot queue immediate alert via {reporter}: {e}"))
+                    }
                 }
             }
         }
-    }
-    let _ = db.conn.busy_timeout(SQLITE_BUSY_BUDGET);
 
-    if enqueue_only {
-        queue_digest_with_budget(
-            db,
-            cfg,
-            oplog,
-            run_id,
-            job_id,
-            digest_event_ms,
-            overall_deadline,
-        );
-        return;
-    }
-
-    let sender = match Sender::new() {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!("uatu: warning: {e}");
-            None
+        if enqueue_only {
+            self.queue_digest(&digest_reporters, digest_event_ms, overall_deadline);
+            return;
         }
-    };
-    if let Some(sender) = &sender {
-        let ctx = DeliverCtx {
-            db,
-            cfg,
-            oplog,
-            sender,
-            host: cfg.host_name(),
-            redactor: redactor.as_ref(),
-        };
-        for id in &own_rows {
-            let remaining = immediate_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                // Leave the remaining owner-scoped rows in `sending` rather
-                // than wait past the cap. Reconciliation requeues them after
-                // this wrapper exits.
-                break;
-            }
-            let _ = db.conn.busy_timeout(remaining.min(SQLITE_BUSY_BUDGET));
-            if let Ok(Some(row)) = db.get_delivery(*id) {
-                report::deliver_row_with_deadline(
-                    &ctx,
-                    &row,
-                    report::per_reporter_budget().min(remaining),
-                    Some(immediate_deadline),
-                );
-            }
-        }
-    } else {
-        for id in &own_rows {
-            let remaining = immediate_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break; // orphan reconciliation recovers the rest
-            }
-            let _ = db.conn.busy_timeout(remaining.min(SQLITE_BUSY_BUDGET));
-            let _ = db.delivery_requeue(*id, now_ms());
-        }
-    }
 
-    // Digest bookkeeping is one transaction across all reporters and happens
-    // only after this run's configured immediate alerts have been attempted.
-    queue_digest_with_budget(
-        db,
-        cfg,
-        oplog,
-        run_id,
-        job_id,
-        digest_event_ms,
-        overall_deadline,
-    );
-
-    let Some(sender) = &sender else { return };
-    let ctx = DeliverCtx {
-        db,
-        cfg,
-        oplog,
-        sender,
-        host: cfg.host_name(),
-        redactor: redactor.as_ref(),
-    };
-    // Opportunistic delivery only if the flush lock is free (SPEC §7). Keep
-    // reconciliation and retention out of the child-exit path: both can scan
-    // unbounded local state and are handled by inspection/flush/prune.
-    if !overall_deadline
-        .saturating_duration_since(Instant::now())
-        .is_zero()
-        && let Ok(Some(_guard)) = lock::try_acquire(&paths.lock)
-    {
-        report::deliver_due(&ctx, me, Some(overall_deadline));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn queue_digest_with_budget(
-    db: &Db,
-    cfg: &Config,
-    oplog: &OpLog,
-    run_id: &str,
-    job_id: &str,
-    event_ms: i64,
-    overall_deadline: Instant,
-) {
-    let remaining = overall_deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        let period = config::digest_period(cfg, job_id);
-        if period != config::DigestPeriod::Off
-            && !events::reporters_for_digest(cfg, job_id).is_empty()
-        {
-            let msg = "post-child budget exhausted before digest membership could be queued";
-            warn(msg);
-            oplog.warn(
-                "digest_queue_failed",
-                msg,
-                &[
-                    ("run_id", serde_json::json!(run_id)),
-                    ("job_id", serde_json::json!(job_id)),
-                ],
-            );
-        }
-        return;
-    }
-    if let Err(e) = db.conn.busy_timeout(remaining.min(SQLITE_BUSY_BUDGET)) {
-        let msg = format!("cannot bound digest queue write: {e}");
-        warn(&msg);
-        oplog.warn("digest_queue_failed", &msg, &[]);
-        return;
-    }
-    let result =
-        report::queue_digest_for_run_bounded(db, cfg, run_id, job_id, event_ms, overall_deadline);
-    let _ = db.conn.busy_timeout(SQLITE_BUSY_BUDGET);
-    if let Err(e) = result {
-        let msg = format!("cannot queue run for digest: {e}");
-        warn(&msg);
-        oplog.warn(
-            "digest_queue_failed",
-            &msg,
-            &[
-                ("run_id", serde_json::json!(run_id)),
-                ("job_id", serde_json::json!(job_id)),
-            ],
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_start_failure(
-    db: &Db,
-    oplog: &OpLog,
-    cfg: &Config,
-    paths: &state::Paths,
-    me: &Liveness,
-    run_id: &str,
-    job_id: &str,
-    code: i32,
-    msg: &str,
-    reporters_enabled: bool,
-    db_ok: bool,
-    redactor: &Arc<Redactor>,
-) -> i32 {
-    eprintln!("uatu: error: {msg}");
-    oplog.error(
-        "child_start_failed",
-        msg,
-        &[
-            ("run_id", serde_json::json!(run_id)),
-            ("job_id", serde_json::json!(job_id)),
-        ],
-    );
-    if db_ok {
-        let end_ms = now_ms();
-        let recorded = match db.finish_run(
-            run_id,
-            "start_failed",
-            end_ms,
-            Some(code as i64),
-            None,
-            false,
-            None,
-            Some(msg),
-            false,
-            &CaptureMeta::default(),
-            &CaptureMeta::default(),
-        ) {
-            Ok(()) => true,
+        let sender = match Sender::new() {
+            Ok(s) => Some(s),
             Err(e) => {
-                warn(&format!("cannot record start failure: {e}"));
-                false
+                warn(e);
+                None
             }
         };
-        if reporters_enabled && recorded {
-            // start_failed reports as a failure event with start detail (SPEC §8).
-            deliver_run_events(
-                db,
-                cfg,
-                oplog,
-                paths,
-                me,
-                run_id,
-                job_id,
-                &[Event::Failure],
-                false,
-                false,
-                end_ms,
-                redactor,
-            );
+        let ctx = sender
+            .as_ref()
+            .map(|sender| DeliverCtx::new(db, self.cfg, oplog, sender, self.redactor));
+        report::deliver_claimed(db, ctx.as_ref(), &claimed, Some(immediate_deadline));
+
+        // Digest bookkeeping is one transaction across all reporters and
+        // happens only after this run's immediate alerts have been attempted.
+        self.queue_digest(&digest_reporters, digest_event_ms, overall_deadline);
+
+        // Opportunistic delivery only if the flush lock is free (SPEC §7).
+        if let Some(ctx) = &ctx
+            && !remaining(overall_deadline).is_zero()
+            && let Ok(Some(_guard)) = lock::try_acquire(&paths.lock)
+        {
+            let _ = report::deliver_due(ctx, self.me, Some(overall_deadline));
         }
     }
-    code
+
+    fn queue_digest(&self, reporters: &[String], event_ms: i64, overall_deadline: Instant) {
+        if reporters.is_empty() {
+            return;
+        }
+        let State { db, oplog, .. } = self.state;
+        let failed = |msg: &str| {
+            warn(msg);
+            oplog.warn("digest_queue_failed", msg, &self.log_ids());
+        };
+        if overall_deadline
+            .saturating_duration_since(Instant::now())
+            .is_zero()
+        {
+            failed("post-child budget exhausted before digest membership could be queued");
+            return;
+        }
+        if let Err(e) = events::queue_digest(
+            db,
+            self.cfg,
+            self.run_id,
+            self.job_id,
+            event_ms,
+            reporters,
+            Some(overall_deadline),
+        ) {
+            failed(&format!("cannot queue run for digest: {e}"));
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::db::{DeliveryState, RunRow};
 
     const OUT: &[u8] = b"out:\0\xff\n";
     const ERR: &[u8] = b"err:\0\xfe\n";
@@ -1344,8 +1144,10 @@ mod tests {
         let code = cmd_run(RunArgs {
             name: Some("worker-failure".into()),
             shell: false,
-            config: Some(dir.join("config.toml")),
-            data_dir: Some(dir.join("state")),
+            state: StateArgs {
+                config: Some(dir.join("config.toml")),
+                data_dir: Some(dir.join("state")),
+            },
             cwd: None,
             env: vec![(
                 "UATU_TEST_MARKER".into(),
@@ -1359,7 +1161,9 @@ mod tests {
         std::process::exit(code);
     }
 
-    fn run_failure(failure: &str, mode: &str) -> (tempfile::TempDir, Db) {
+    /// Run the wrapper with one worker failing to start; returns the single
+    /// recorded run.
+    fn run_failure(failure: &str, mode: &str) -> (tempfile::TempDir, Db, RunRow) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
@@ -1403,9 +1207,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let output = child.wait_with_output().unwrap();
+        let expected_exit = if mode == "timeout" { 124 } else { 37 };
         assert_eq!(
             output.status.code(),
-            Some(if mode == "timeout" { 124 } else { 37 }),
+            Some(expected_exit),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -1433,90 +1238,58 @@ mod tests {
             b"x",
             "child executed exactly once"
         );
-        let db = Db::open(&dir.path().join("state/uatu.db")).unwrap();
-        let (count, exit): (u32, i32) = db
-            .conn
-            .query_row("SELECT COUNT(*), exit_code FROM runs", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(exit, if mode == "timeout" { 124 } else { 37 });
-        (dir, db)
+        let db = Db::open(&dir.path().join("state/uatu.db"), None).unwrap();
+        let mut runs = db.history(10, None, None).unwrap();
+        assert_eq!(runs.len(), 1);
+        let run = runs.remove(0);
+        assert_eq!(run.exit_code, Some(expected_exit.into()));
+        (dir, db, run)
     }
 
     #[test]
     fn failed_pump_reservation_preserves_output_exit_and_history() {
         for failure in ["stdout", "stderr"] {
-            let (_dir, db) = run_failure(failure, "normal");
-            let (reason, stored, detached): (String, i64, bool) = db
-                .conn
-                .query_row(
-                    "SELECT stdout_reason, stdout_bytes_stored, detached_children FROM runs",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )
-                .unwrap();
+            let (_dir, _db, run) = run_failure(failure, "normal");
+            let reason = run.stdout.reason.unwrap();
             assert!(reason.contains("cannot start output workers"));
-            assert_eq!(stored, 0);
-            assert!(!detached);
+            assert_eq!(run.stdout.bytes_stored, 0);
+            assert!(!run.detached_children);
         }
     }
 
     #[test]
     fn failed_pump_reservation_retains_timeout_and_interruption() {
         for failure in ["stdout", "stderr"] {
-            let (_dir, db) = run_failure(failure, "timeout");
-            let timed_out: bool = db
-                .conn
-                .query_row("SELECT timeout_fired FROM runs", [], |row| row.get(0))
-                .unwrap();
-            assert!(timed_out);
-            let (_dir, db) = run_failure(failure, "interrupt");
-            let signal: String = db
-                .conn
-                .query_row("SELECT interrupted_by FROM runs", [], |row| row.get(0))
-                .unwrap();
-            assert_eq!(signal, "SIGTERM");
+            let (_dir, _db, run) = run_failure(failure, "timeout");
+            assert!(run.timeout_fired);
+            let (_dir, _db, run) = run_failure(failure, "interrupt");
+            assert_eq!(run.interrupted_by.as_deref(), Some("SIGTERM"));
         }
     }
 
     #[test]
     fn failed_capture_workers_preserve_output_and_record_omitted_bytes() {
-        let (_dir, db) = run_failure("capture", "normal");
-        for stream in ["stdout", "stderr"] {
-            let (total, stored, omitted, reason, path): (i64, i64, i64, String, Option<String>) = db.conn.query_row(
-                &format!("SELECT {stream}_bytes_total, {stream}_bytes_stored, {stream}_bytes_omitted, {stream}_reason, {stream}_path FROM runs"), [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            ).unwrap();
-            assert_eq!(total, OUT.len() as i64);
-            assert_eq!(stored, 0);
-            assert_eq!(omitted, total);
+        let (_dir, _db, run) = run_failure("capture", "normal");
+        for meta in [&run.stdout, &run.stderr] {
+            assert_eq!(meta.bytes_total, OUT.len() as u64);
+            assert_eq!(meta.bytes_stored, 0);
+            assert_eq!(meta.bytes_omitted, meta.bytes_total);
+            let reason = meta.reason.as_deref().unwrap();
             assert!(reason.contains("cannot start capture worker"));
-            assert!(path.is_none());
+            assert!(meta.path.is_none());
         }
     }
 
     #[test]
     fn failed_long_run_worker_queues_delivery_after_child_exit() {
-        let (_dir, db) = run_failure("long-run", "long-run");
-        let fired: bool = db
-            .conn
-            .query_row("SELECT long_run_fired FROM runs", [], |row| row.get(0))
-            .unwrap();
-        assert!(fired);
-        let (event, state, attempts): (String, String, u32) = db
-            .conn
-            .query_row(
-                "SELECT event, state, attempt_count FROM deliveries",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(event, "long_run");
-        assert_eq!(state, "queued");
+        let (_dir, db, run) = run_failure("long-run", "long-run");
+        assert!(run.long_run_fired);
+        let deliveries = db.deliveries_for_run(&run.run_id).unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].event, "long_run");
+        assert_eq!(deliveries[0].state, DeliveryState::Queued);
         assert_eq!(
-            attempts, 0,
+            deliveries[0].attempt_count, 0,
             "failed worker must not trigger synchronous network work"
         );
     }

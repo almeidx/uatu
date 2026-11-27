@@ -91,14 +91,11 @@ fn wizard_preserves_existing_config_and_writes_backup() {
     let (code, out, err) = env.run_input(env.cmd_raw(&["config", "wizard", "--config", t]), script);
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
 
-    // The pre-existing file is backed up verbatim — and the backup is 0600,
-    // never inheriting the original's loose mode (it can hold secrets).
     let bak = env.dir.path().join("existing.toml.bak");
     assert!(bak.exists(), "a .bak backup must be written");
     assert_eq!(std::fs::read_to_string(&bak).unwrap(), original);
     assert_eq!(mode(&bak), 0o600, "backup must be 0600, not inherit 0644");
 
-    // The new file keeps the old job AND has the new reporter.
     let text = std::fs::read_to_string(&target).unwrap();
     assert!(text.contains("[jobs.existing]"), "{text}");
     assert!(text.contains("schedule_label = \"hourly\""), "{text}");
@@ -111,10 +108,10 @@ fn wizard_preserves_existing_config_and_writes_backup() {
 #[test]
 fn wizard_smtp_reporter_round_trips_and_validates() {
     let env = TestEnv::new();
-    // hub:reporters, add:smtp, name=ops, host, port=587, tls=starttls,
+    // hub:reporters, add:smtp, name=ops, host, tls=starttls, port=587,
     // username blank, from, recipients, no restriction, done, save, decline.
     let script =
-        "1\n2\nops\nsmtp.example.com\n587\n1\n\nops@example.com\nops@example.com\nn\n3\n6\nn\n";
+        "1\n2\nops\nsmtp.example.com\n1\n587\n\nops@example.com\nops@example.com\nn\n3\n6\nn\n";
     let (code, out, err) = env.run_input(env.cmd_raw(&["config", "wizard"]), script);
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
 

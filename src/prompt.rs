@@ -9,8 +9,8 @@
 //!   **Esc to go back, Ctrl-C to quit**. Used when stdin and stdout are a TTY.
 //! - [`LinePrompt`] — a line-at-a-time reader (type the option number / `y`,`n`,
 //!   press Enter) for pipes, redirected input, CI, and every test, so the wizard
-//!   stays fully scriptable. Generic over `BufRead`/`Write`; it never cancels or
-//!   aborts.
+//!   stays fully scriptable. Generic over `BufRead`/`Write`; it never aborts, and
+//!   cancels only when its input ends before a required answer was given.
 //!
 //! Input methods return [`PromptResult`]: `Err(PromptError::Cancel)` for Esc
 //! (the wizard returns to its menu) and `Err(PromptError::Abort)` for Ctrl-C
@@ -47,6 +47,7 @@ pub trait Ui {
     fn at_eof(&self) -> bool;
     fn text(&mut self, question: &str, default: Option<&str>) -> PromptResult<String>;
     fn confirm(&mut self, question: &str, default: bool) -> PromptResult<bool>;
+    /// `options` must not be empty.
     fn select(&mut self, question: &str, options: &[&str], default: usize) -> PromptResult<usize>;
     fn multi_select(
         &mut self,
@@ -61,13 +62,35 @@ pub trait Ui {
         self.text(question, None)
     }
 
-    fn blank(&mut self) -> io::Result<()> {
-        self.say("")
+    /// Re-ask until `parse` accepts the answer, returning what it produced.
+    /// Esc/Ctrl-C propagate out unchanged. When the input has ended and the
+    /// (defaulted) answer is still rejected, no valid answer can ever arrive:
+    /// that is a `Cancel`, so a truncated stream can never wedge a loop.
+    fn text_parsed<T, F>(
+        &mut self,
+        question: &str,
+        default: Option<&str>,
+        mut parse: F,
+    ) -> PromptResult<T>
+    where
+        F: FnMut(&str) -> Result<T, String>,
+    {
+        loop {
+            let answer = self.text(question, default)?;
+            match parse(&answer) {
+                Ok(value) => return Ok(value),
+                Err(e) => {
+                    self.say(&format!("  ! {e}"))?;
+                    if self.at_eof() {
+                        return Err(PromptError::Cancel);
+                    }
+                }
+            }
+        }
     }
 
-    /// Re-ask until `validate` accepts. On EOF the (defaulted) answer is
-    /// returned even if invalid, so a truncated stream can never wedge a loop.
-    /// Esc/Ctrl-C propagate out unchanged.
+    /// [`text_parsed`](Ui::text_parsed) for answers used as typed: re-ask until
+    /// `validate` accepts, with the same end-of-input `Cancel`.
     fn text_validated<F>(
         &mut self,
         question: &str,
@@ -77,18 +100,7 @@ pub trait Ui {
     where
         F: FnMut(&str) -> Result<(), String>,
     {
-        loop {
-            let answer = self.text(question, default)?;
-            match validate(&answer) {
-                Ok(()) => return Ok(answer),
-                Err(e) => {
-                    self.say(&format!("  ! {e}"))?;
-                    if self.at_eof() {
-                        return Ok(answer);
-                    }
-                }
-            }
-        }
+        self.text_parsed(question, default, |a| validate(a).map(|()| a.to_string()))
     }
 }
 
@@ -99,10 +111,6 @@ pub trait Ui {
 pub fn stdio_is_tty() -> bool {
     io::stdin().is_terminal() && io::stdout().is_terminal() && io::stderr().is_terminal()
 }
-
-// ---------------------------------------------------------------------------
-// Line-based backend (pipes / tests) — never cancels or aborts.
-// ---------------------------------------------------------------------------
 
 pub struct LinePrompt<R: BufRead, W: Write> {
     reader: R,
@@ -178,8 +186,7 @@ impl<R: BufRead, W: Write> Ui for LinePrompt<R, W> {
     }
 
     fn select(&mut self, question: &str, options: &[&str], default: usize) -> PromptResult<usize> {
-        debug_assert!(!options.is_empty(), "select requires at least one option");
-        let default = default.min(options.len().saturating_sub(1));
+        let default = default.min(options.len() - 1);
         loop {
             self.say(question)?;
             for (i, opt) in options.iter().enumerate() {
@@ -268,10 +275,6 @@ fn default_indices(selected: &[bool], len: usize) -> Vec<usize> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Terminal backend (the `inquire` crate)
-// ---------------------------------------------------------------------------
-
 /// Map inquire's error to the wizard's cancel/abort signal. Esc cancels the
 /// current prompt; Ctrl-C interrupts; everything else is an I/O failure.
 fn map_err(e: InquireError) -> PromptError {
@@ -283,14 +286,7 @@ fn map_err(e: InquireError) -> PromptError {
     }
 }
 
-#[derive(Default)]
 pub struct TermUi;
-
-impl TermUi {
-    pub fn new() -> TermUi {
-        TermUi
-    }
-}
 
 impl Ui for TermUi {
     fn say(&mut self, line: &str) -> io::Result<()> {
@@ -330,9 +326,6 @@ impl Ui for TermUi {
     }
 
     fn select(&mut self, question: &str, options: &[&str], default: usize) -> PromptResult<usize> {
-        if options.is_empty() {
-            return Ok(0);
-        }
         let opts: Vec<String> = options.iter().map(|s| s.to_string()).collect();
         let start = default.min(opts.len() - 1);
         Select::new(question, opts)
@@ -350,10 +343,6 @@ impl Ui for TermUi {
         options: &[&str],
         default_selected: &[bool],
     ) -> PromptResult<Vec<usize>> {
-        if options.is_empty() {
-            // inquire errors on an empty list; match select / LinePrompt instead.
-            return Ok(Vec::new());
-        }
         let opts: Vec<String> = options.iter().map(|s| s.to_string()).collect();
         let defaults: Vec<usize> = default_indices(default_selected, opts.len());
         MultiSelect::new(question, opts)
@@ -448,6 +437,19 @@ mod tests {
     }
 
     #[test]
+    fn text_validated_cancels_when_input_ends_without_a_valid_answer() {
+        let reject = |_: &str| Err::<(), String>("nope".into());
+        let mut p = LinePrompt::new(&b"bad\n"[..], Vec::new());
+        assert!(matches!(
+            p.text_validated("x", Some("still-bad"), reject),
+            Err(PromptError::Cancel)
+        ));
+        let mut p = LinePrompt::new(&b""[..], Vec::new());
+        let accepted = p.text_validated("x", Some("d"), |_| Ok(())).unwrap();
+        assert_eq!(accepted, "d");
+    }
+
+    #[test]
     fn text_validated_reprompts_until_valid() {
         let (v, out) = run("bad\ngood\n", |p| {
             p.text_validated("x", None, |a| {
@@ -470,8 +472,8 @@ mod tests {
 
     #[test]
     fn map_err_translates_cancel_abort_and_io() {
-        // The wizard's whole cancel-to-go-back / Ctrl-C-quit contract rides on
-        // this mapping; the deleted pty tests were the only prior coverage.
+        // The wizard's Esc-goes-back / Ctrl-C-quits contract rides on this
+        // mapping, and no test can drive `TermUi` without a terminal.
         assert!(matches!(
             map_err(InquireError::OperationCanceled),
             PromptError::Cancel
@@ -484,7 +486,6 @@ mod tests {
             map_err(InquireError::IO(io::Error::other("boom"))),
             PromptError::Io(_)
         ));
-        // Any other inquire error degrades to a plain I/O error, not a cancel.
         assert!(matches!(map_err(InquireError::NotTTY), PromptError::Io(_)));
     }
 

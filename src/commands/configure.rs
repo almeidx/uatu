@@ -12,50 +12,44 @@
 //! This command writes config and (only when the user opts in at the end)
 //! sends test notifications. It never opens run state or touches the database.
 
+use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use crate::commands::maintain::{NotifyTestArgs, cmd_notify_test};
+use crate::commands::notify::send_tests;
+use crate::commands::{CmdResult, write_config_file};
 use crate::config::{
-    self, ALL_DIGEST_PERIODS, ByteSize, CaptureMode, Config, DEFAULT_EVENTS, DigestPeriod,
-    DiscordCfg, Dur, JobCfg, SmtpCfg, SmtpTls,
+    self, ByteSize, CaptureMode, Config, DigestPeriod, DiscordCfg, Dur, JobCfg, ReporterKind,
+    SmtpCfg, SmtpTls,
 };
-use crate::events::{ALL_EVENTS, Event};
-use crate::identity::valid_slug;
+use crate::events::{DEFAULT_EVENTS, Event};
+use crate::identity::{SLUG_PATTERN, valid_slug};
 use crate::prompt::{self, LinePrompt, PromptError, PromptResult, TermUi, Ui};
+use crate::redact::Redactor;
 use crate::state;
-use crate::util::{parse_bytes, parse_duration};
+use crate::util::{parse_bytes, parse_duration, parse_env_assignment, warn};
 
-/// Events offered in the global / per-job routing menus: every event except
-/// `digest`. Digest delivery is governed by the `digest` cadence field, not by
-/// the job-effective event set (`reporters_for_digest` in `events.rs`), so
-/// offering it here would be inert.
+#[derive(clap::Args)]
+pub struct WizardArgs {
+    /// Config file to create or update (default: standard config location)
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+}
+
+/// Events offered in the global / per-job routing menus: the immediate ones.
+/// `digest` would be inert there (see [`Event::is_immediate`]).
 fn routing_event_names() -> Vec<&'static str> {
-    ALL_EVENTS
+    Event::ALL
         .iter()
-        .filter(|&&e| e != Event::Digest)
+        .filter(|e| e.is_immediate())
         .map(|e| e.as_str())
         .collect()
 }
 
-/// Events a reporter's own filter may list — all of them, since a reporter
-/// filter is the one place `digest` is a meaningful opt-in / opt-out
-/// (`reporter_accepts` / `reporters_for_digest`).
-fn reporter_event_names() -> Vec<&'static str> {
-    ALL_EVENTS.iter().map(|e| e.as_str()).collect()
-}
-
-pub struct ConfigureArgs {
-    /// Explicit target path (`--config` for `config wizard`, `--path` for
-    /// `init --interactive`). When absent, the standard config location is
-    /// used.
-    pub target: Option<PathBuf>,
-}
-
-pub fn cmd_configure(args: ConfigureArgs) -> i32 {
-    let target = args
-        .target
+/// Run the wizard against `target` (`--config` for `config wizard`, `--path`
+/// for `init --interactive`), or the standard config location.
+pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
+    let target = target
         .or_else(|| config::resolve_config_path(None))
         .unwrap_or_else(config::default_config_target);
 
@@ -64,25 +58,31 @@ pub fn cmd_configure(args: ConfigureArgs) -> i32 {
     if existed {
         let loaded = config::load_runtime(Some(&target));
         if let Some(e) = &loaded.invalid {
-            eprintln!("uatu: warning: existing config is unusable ({e})");
-            eprintln!("uatu: warning: a backup is kept; the wizard starts from an empty config");
+            warn(format_args!("existing config is unusable ({e})"));
+            warn("a backup is kept; the wizard starts from an empty config");
         } else {
-            for w in &loaded.warnings {
-                eprintln!("uatu: warning: {w}");
+            loaded.warnings.iter().for_each(warn);
+            if let Some(e) = &loaded.redaction_invalid {
+                warn(e);
+                warn(
+                    "the wizard starts from an empty [redaction] and rewrites the table from scratch",
+                );
             }
             cfg = loaded.config;
         }
+        println!("Editing existing config: {}", target.display());
+        println!("Comments and formatting are normalized on save; a .bak backup is kept.");
     }
 
     // Arrow-key TUI when attached to a terminal; line-based reader otherwise
     // (pipes, redirected input, tests) so the wizard stays fully scriptable.
     let outcome_res = if prompt::stdio_is_tty() {
-        drive_ui(&mut cfg, &mut TermUi::new(), existed, &target)
+        run_wizard(&mut cfg, &mut TermUi)
     } else {
         let stdin = io::stdin();
         let stdout = io::stdout();
         let mut p = LinePrompt::new(stdin.lock(), stdout.lock());
-        drive_ui(&mut cfg, &mut p, existed, &target)
+        run_wizard(&mut cfg, &mut p)
     };
 
     let outcome = match outcome_res {
@@ -91,61 +91,45 @@ pub fn cmd_configure(args: ConfigureArgs) -> i32 {
         // is treated the same — write nothing.
         Err(PromptError::Abort) | Err(PromptError::Cancel) => {
             println!("\nCancelled — no changes written.");
-            return 0;
+            return Ok(0);
         }
-        Err(PromptError::Io(e)) => {
-            eprintln!("uatu: error: input error: {e}");
-            return 1;
-        }
+        Err(PromptError::Io(e)) => return Err(format!("input error: {e}")),
     };
 
     let send_test = match outcome {
         Outcome::Quit => {
             println!("No changes written.");
-            return 0;
+            return Ok(0);
         }
         Outcome::Save { send_test } => send_test,
     };
 
     let rendered = render_config(&cfg);
-    if let Some(parent) = target.parent()
-        && let Err(e) = state::mkdir_0700_all(parent)
-    {
-        eprintln!("uatu: error: cannot create {}: {e}", parent.display());
-        return 1;
-    }
     if existed {
         let bak = backup_path(&target);
         // Write the backup through write_0600 (not fs::copy, which would
         // inherit the source file's mode) so a previously loose-mode config
         // never leaves its webhook URLs / SMTP passwords world-readable.
-        let backed_up = std::fs::read(&target).and_then(|bytes| state::write_0600(&bak, &bytes));
-        if let Err(e) = backed_up {
-            eprintln!(
-                "uatu: error: cannot back up {} to {}: {e}",
-                target.display(),
-                bak.display()
-            );
-            return 1;
-        }
+        std::fs::read(&target)
+            .and_then(|bytes| state::write_0600(&bak, &bytes))
+            .map_err(|e| {
+                format!(
+                    "cannot back up {} to {}: {e}",
+                    target.display(),
+                    bak.display()
+                )
+            })?;
         println!("Backed up previous config to {}", bak.display());
     }
-    if let Err(e) = state::write_0600(&target, rendered.as_bytes()) {
-        eprintln!("uatu: error: cannot write {}: {e}", target.display());
-        return 1;
-    }
+    write_config_file(&target, rendered.as_bytes())?;
     println!("Wrote {}", target.display());
     println!("Run `uatu config validate` to double-check.");
 
     if send_test {
         println!("Sending test notification(s)...");
-        return cmd_notify_test(NotifyTestArgs {
-            reporter: None,
-            config: Some(target),
-            data_dir: None,
-        });
+        return send_tests(Some(target), None);
     }
-    0
+    Ok(0)
 }
 
 enum Outcome {
@@ -153,24 +137,13 @@ enum Outcome {
     Quit,
 }
 
-fn drive_ui<U: Ui>(
-    cfg: &mut Config,
-    ui: &mut U,
-    existed: bool,
-    target: &Path,
-) -> PromptResult<Outcome> {
-    if existed {
-        ui.say(&format!("Editing existing config: {}", target.display()))?;
-        ui.say("Comments and formatting are normalized on save; a .bak backup is kept.")?;
-    }
-    run_wizard(cfg, ui)
-}
-
+/// Ends on "Review & save" (also the menu's default, so an exhausted input
+/// stream saves what was gathered) or "Quit".
 fn run_wizard<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<Outcome> {
     p.say("uatu interactive configuration")?;
     p.say("Enter accepts the [default]; Esc goes back; Ctrl-C quits without saving.")?;
     loop {
-        p.blank()?;
+        p.say("")?;
         p.say(&format!(
             "Current: {} Discord, {} email reporter(s), {} job(s).",
             cfg.discord.len(),
@@ -210,9 +183,6 @@ fn run_wizard<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<Outcome> {
             Err(PromptError::Cancel) => p.say("  (cancelled — back to menu)")?,
             Err(e) => return Err(e),
         }
-        if p.at_eof() {
-            break;
-        }
     }
 
     let send_test = if cfg.discord.is_empty() && cfg.smtp.is_empty() {
@@ -230,8 +200,7 @@ fn run_wizard<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<Outcome> {
     Ok(Outcome::Save { send_test })
 }
 
-// ----- reporters -----
-
+/// The reporter menu loop; "Done" is its default, so it ends when input does.
 fn configure_reporters<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
     loop {
         let kind = match p.select(
@@ -255,139 +224,123 @@ fn configure_reporters<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
             Err(PromptError::Cancel) => p.say("  (cancelled this reporter)")?,
             Err(e) => return Err(e),
         }
-        if p.at_eof() {
-            break;
-        }
     }
-    Ok(())
 }
 
 fn add_discord<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
     let name = p.text_validated("Reporter name", Some("default"), slug_check)?;
-    if !valid_slug(&name) {
-        p.say("  (skipped — invalid reporter name)")?;
-        return Ok(());
-    }
-    let (cur_url, cur_events, cur_max) = match cfg.discord.get(&name) {
-        Some(d) => (
-            Some(d.webhook_url.clone()),
-            d.events.clone(),
-            d.max_message_chars,
-        ),
-        None => (None, None, None),
-    };
-    let url = p.text_validated("Discord webhook URL", cur_url.as_deref(), |a| {
-        if a.starts_with("https://") || a.starts_with("http://") {
-            Ok(())
-        } else {
-            Err("must be an http(s):// URL".into())
-        }
-    })?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        p.say("  (skipped — no valid webhook URL given)")?;
-        return Ok(());
-    }
-    let events = ask_event_restriction(p, cur_events)?;
+    let existing = cfg.discord.get(&name);
+    let webhook_url = p.text_validated(
+        "Discord webhook URL",
+        existing.map(|d| d.webhook_url.as_str()),
+        |a| {
+            if config::valid_webhook_url(a) {
+                Ok(())
+            } else {
+                Err("must be an http(s):// URL".into())
+            }
+        },
+    )?;
+    let events = ask_event_restriction(p, existing.and_then(|d| d.events.clone()))?;
+    let max_message_chars = existing.and_then(|d| d.max_message_chars);
+    let full_name = ReporterKind::Discord.full_name(&name);
     cfg.discord.insert(
-        name.clone(),
+        name,
         DiscordCfg {
-            webhook_url: url,
-            max_message_chars: cur_max,
+            webhook_url,
+            max_message_chars,
             events,
         },
     );
-    enable_global_reporter(cfg, &format!("discord.{name}"));
+    enable_global_reporter(cfg, &full_name);
     p.say(&format!(
-        "  ✓ discord.{name} saved and enabled in [notify].reporters"
+        "  ✓ {full_name} saved and enabled in [notify].reporters"
     ))?;
     Ok(())
 }
 
 fn add_smtp<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
     let name = p.text_validated("Reporter name", Some("ops"), slug_check)?;
-    if !valid_slug(&name) {
-        p.say("  (skipped — invalid reporter name)")?;
-        return Ok(());
-    }
-    let existing = cfg.smtp.get(&name).cloned();
-    let cur = |f: fn(&SmtpCfg) -> Option<String>| existing.as_ref().and_then(f);
+    let existing = cfg.smtp.get(&name);
 
-    let host = ask_required(p, "SMTP host", cur(|s| Some(s.host.clone())).as_deref())?;
-    let port_default = existing
-        .as_ref()
-        .and_then(|s| s.port)
-        .map(|n| n.to_string())
-        .unwrap_or_else(|| "587".to_string());
-    let port_str = p.text_validated("SMTP port", Some(&port_default), |a| {
-        match a.parse::<u16>() {
-            Ok(n) if n >= 1 => Ok(()),
-            _ => Err("must be a port number (1-65535)".into()),
-        }
-    })?;
-    let port = port_str.parse::<u16>().ok().filter(|&n| n >= 1);
-    let tls_opts = ["starttls", "smtps", "none"];
-    let tls_default = existing
-        .as_ref()
-        .and_then(|s| s.tls)
-        .map(smtp_tls_str)
-        .and_then(|t| tls_opts.iter().position(|o| *o == t))
-        .unwrap_or(0);
-    let tls = parse_smtp_tls(tls_opts[p.select("Transport security:", &tls_opts, tls_default)?]);
+    let host = ask_required(p, "SMTP host", existing.map(|s| s.host.as_str()))?;
+    let tls = select_from(
+        p,
+        "Transport security:",
+        SmtpTls::ALL,
+        SmtpTls::NAMES,
+        existing
+            .and_then(|s| s.tls)
+            .unwrap_or(config::DEFAULT_SMTP_TLS),
+    )?;
     if tls == SmtpTls::None {
         p.say(
             "  ! note: tls = none sends mail and credentials in cleartext (localhost relays only)",
         )?;
     }
+    let port_default = existing
+        .and_then(|s| s.port)
+        .unwrap_or_else(|| tls.default_port())
+        .to_string();
+    let port = p.text_parsed("SMTP port", Some(&port_default), |a| {
+        match a.parse::<u16>() {
+            Ok(n) if n >= 1 => Ok(n),
+            _ => Err("must be a port number (1-65535)".to_string()),
+        }
+    })?;
     let username = ask_opt_string(
         p,
         "SMTP username (auth)",
-        cur(|s| s.username.clone()).as_deref(),
+        existing.and_then(|s| s.username.as_deref()),
     )?;
     let password = if username.is_some() {
-        ask_opt_secret(p, "SMTP password", cur(|s| s.password.clone()).as_deref())?
+        ask_opt_secret(
+            p,
+            "SMTP password",
+            existing.and_then(|s| s.password.as_deref()),
+        )?
     } else {
         None
     };
-    let from = ask_required(p, "From address", cur(|s| Some(s.from.clone())).as_deref())?;
-    let rcpt_default = existing.as_ref().map(|s| s.recipients.join(", "));
-    let rcpt_raw = p.text_validated(
+    let from = ask_required(p, "From address", existing.map(|s| s.from.as_str()))?;
+    let rcpt_default = existing.map(|s| s.recipients.join(", "));
+    let recipients = p.text_parsed(
         "Recipients (comma-separated)",
         rcpt_default.as_deref(),
         |a| {
-            if a.split(',').any(|x| !x.trim().is_empty()) {
-                Ok(())
+            let list: Vec<String> = a
+                .split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect();
+            if list.is_empty() {
+                Err("at least one recipient is required".to_string())
             } else {
-                Err("at least one recipient is required".into())
+                Ok(list)
             }
         },
     )?;
-    let recipients: Vec<String> = rcpt_raw
-        .split(',')
-        .map(|x| x.trim().to_string())
-        .filter(|x| !x.is_empty())
-        .collect();
-    if host.trim().is_empty() || from.trim().is_empty() || recipients.is_empty() {
-        p.say("  (skipped — host, from and at least one recipient are required)")?;
-        return Ok(());
-    }
-    let events = ask_event_restriction(p, existing.as_ref().and_then(|s| s.events.clone()))?;
+    let events = ask_event_restriction(p, existing.and_then(|s| s.events.clone()))?;
+    let max_message_chars = existing.and_then(|s| s.max_message_chars);
+    let full_name = ReporterKind::Smtp.full_name(&name);
     cfg.smtp.insert(
-        name.clone(),
+        name,
         SmtpCfg {
             host,
-            port,
+            port: Some(port),
             tls: Some(tls),
             username,
             password,
             from,
             recipients,
-            max_message_chars: existing.as_ref().and_then(|s| s.max_message_chars),
+            max_message_chars,
             events,
         },
     );
-    enable_global_reporter(cfg, &format!("smtp.{name}"));
+    enable_global_reporter(cfg, &full_name);
     p.say(&format!(
-        "  ✓ smtp.{name} saved and enabled in [notify].reporters"
+        "  ✓ {full_name} saved and enabled in [notify].reporters"
     ))?;
     Ok(())
 }
@@ -405,17 +358,19 @@ fn ask_event_restriction<U: Ui>(
     if !restrict {
         return Ok(None);
     }
-    let names = reporter_event_names();
-    let defaults = event_defaults(current.as_deref(), &names, &names);
+    // Every event: a reporter's own filter is the one place `digest` is a
+    // meaningful opt-in / opt-out.
+    let names = Event::NAMES;
+    let defaults = event_defaults(current.as_deref(), names, names);
     let idx = p.multi_select(
         "Events for this reporter (include digest to receive aggregate summaries):",
-        &names,
+        names,
         &defaults,
     )?;
     if idx.is_empty() {
         p.say("  ! note: no events selected — this reporter will stay silent until you add some")?;
     }
-    Ok(Some(events_from_indices(&idx, &names)))
+    Ok(Some(events_from_indices(&idx, names)))
 }
 
 fn enable_global_reporter(cfg: &mut Config, full_name: &str) {
@@ -425,17 +380,17 @@ fn enable_global_reporter(cfg: &mut Config, full_name: &str) {
     }
 }
 
-// ----- notification routing -----
-
 fn configure_notify<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
-    // Collect every answer first; only commit once the section completes, so an
-    // Esc partway through discards the whole edit.
     let names = routing_event_names();
-    let defaults = event_defaults(cfg.notify.events.as_deref(), &DEFAULT_EVENTS, &names);
+    let defaults = event_defaults(
+        cfg.notify.events.as_deref(),
+        &DEFAULT_EVENTS.map(Event::as_str),
+        &names,
+    );
     let idx = p.multi_select("Alert on which events (global default)?", &names, &defaults)?;
     let events = merge_events(&idx, &names, cfg.notify.events.as_deref());
 
-    let all = reporter_names(cfg);
+    let all = cfg.reporter_names();
     let reporters = if all.is_empty() {
         p.say("  (no reporters configured yet — add some from the main menu to route alerts)")?;
         None
@@ -456,7 +411,9 @@ fn configure_notify<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
 
     let fo = p.confirm(
         "Include redacted output tails on failure alerts?",
-        cfg.notify.failure_output.unwrap_or(true),
+        cfg.notify
+            .failure_output
+            .unwrap_or(config::DEFAULT_FAILURE_OUTPUT),
     )?;
     let digest = ask_global_digest(p, cfg.notify.digest)?;
 
@@ -469,11 +426,8 @@ fn configure_notify<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
     Ok(())
 }
 
-// ----- per-job overrides -----
-
 fn configure_job<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
-    // Offer the jobs already in the config to edit, plus a "new job" entry.
-    // (The wizard never reads run history, so only configured jobs are known.)
+    // The wizard never reads run history, so only configured jobs are known.
     let existing: Vec<String> = cfg.jobs.keys().cloned().collect();
     let name = if existing.is_empty() {
         match prompt_new_job_name(p)? {
@@ -508,18 +462,14 @@ fn configure_job<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
         "Working directory (changes how the job runs)",
         job.cwd.as_deref(),
     )?;
-    job.timeout = ask_opt_duration(
-        p,
-        "Timeout (kills the job when exceeded)",
-        job.timeout.map(|d| d.0),
-    )?;
+    job.timeout = ask_opt_duration(p, "Timeout (kills the job when exceeded)", job.timeout)?;
     job.expected_duration = ask_opt_duration(
         p,
         "Expected duration (one long_run alert past this)",
-        job.expected_duration.map(|d| d.0),
+        job.expected_duration,
     )?;
 
-    let all = reporter_names(cfg);
+    let all = cfg.reporter_names();
     if !all.is_empty()
         && p.confirm(
             "Restrict this job to specific reporters? (No = use global)",
@@ -550,27 +500,23 @@ fn configure_job<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
         "Set environment variables for this job?",
         !job.env.is_empty(),
     )? {
+        // Blank stops, and blank is what an exhausted input stream answers.
         loop {
             let kv = p.text("NAME=value (blank to stop)", None)?;
             if kv.is_empty() {
                 break;
             }
-            match kv.split_once('=') {
-                Some((k, v)) if is_env_name(k) => {
-                    job.env.insert(k.to_string(), v.to_string());
+            match parse_env_assignment(&kv) {
+                Ok((k, v)) => {
+                    job.env.insert(k, v);
                 }
-                _ => p.say("  ! expected NAME=value with a valid variable name")?,
-            }
-            if p.at_eof() {
-                break;
+                Err(_) => p.say("  ! expected NAME=value with a valid variable name")?,
             }
         }
     }
 
-    // A job with no fields renders to nothing (push_table drops an empty
-    // table), so don't claim it was saved. Editing an existing job that the
-    // user cleared removes its (now empty) entry instead.
-    if job_has_fields(&job) {
+    // A job with no overrides configures nothing, so don't claim it was saved.
+    if job != JobCfg::default() {
         cfg.jobs.insert(name.clone(), job);
         p.say(&format!("  ✓ job {name} saved"))?;
     } else if existed_job {
@@ -582,26 +528,7 @@ fn configure_job<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
     Ok(())
 }
 
-fn job_has_fields(j: &JobCfg) -> bool {
-    j.cwd.is_some()
-        || !j.env.is_empty()
-        || j.timeout.is_some()
-        || j.expected_duration.is_some()
-        || j.schedule_label.is_some()
-        || j.reporters.is_some()
-        || j.events.is_some()
-        || j.capture_stdout.is_some()
-        || j.capture_stderr.is_some()
-        || j.capture_mode.is_some()
-        || j.capture_head_bytes.is_some()
-        || j.capture_tail_bytes.is_some()
-        || j.kill_grace.is_some()
-        || j.failure_output.is_some()
-        || j.digest.is_some()
-}
-
-/// Prompt for a brand-new job name. `None` means the user cancelled (blank or
-/// an invalid name).
+/// `None` means the user cancelled (blank or an invalid name).
 fn prompt_new_job_name<U: Ui>(p: &mut U) -> PromptResult<Option<String>> {
     let name = p.text(
         "New job name (matches `uatu run --name`, blank to cancel)",
@@ -610,68 +537,62 @@ fn prompt_new_job_name<U: Ui>(p: &mut U) -> PromptResult<Option<String>> {
     if name.is_empty() {
         return Ok(None);
     }
-    if !valid_slug(&name) {
-        p.say("  ! invalid name; must match ^[A-Za-z0-9._-]+$")?;
+    if let Err(rule) = slug_check(&name) {
+        p.say(&format!("  ! invalid name; {rule}"))?;
         return Ok(None);
     }
     Ok(Some(name))
 }
 
-// ----- global & capture -----
-
 fn configure_global<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
-    // Collect first, commit at the end so an Esc discards the whole section.
-    let host_default = cfg
-        .global
-        .host_name
-        .clone()
-        .unwrap_or_else(crate::util::hostname);
+    let host_default = cfg.host_name();
     let host = p.text("Host name shown in alerts", Some(&host_default))?;
-
-    let modes = ["capped", "full", "off"];
-    let cur_mode = cfg
-        .global
-        .capture_mode
-        .map(capture_mode_str)
-        .unwrap_or("capped");
-    let di = modes.iter().position(|m| *m == cur_mode).unwrap_or(0);
-    let mi = p.select("Capture mode for child output:", &modes, di)?;
-
-    let stdout = p.confirm("Capture stdout?", cfg.global.capture_stdout.unwrap_or(true))?;
-    let stderr = p.confirm("Capture stderr?", cfg.global.capture_stderr.unwrap_or(true))?;
-    let kill_grace = ask_opt_duration(
+    let mode = select_from(
         p,
-        "Kill grace (TERM→KILL window)",
-        cfg.global.kill_grace.map(|d| d.0),
+        "Capture mode for child output:",
+        CaptureMode::ALL,
+        CaptureMode::NAMES,
+        cfg.global
+            .capture_mode
+            .unwrap_or(config::DEFAULT_CAPTURE_MODE),
     )?;
+    let stdout = p.confirm(
+        "Capture stdout?",
+        cfg.global
+            .capture_stdout
+            .unwrap_or(config::DEFAULT_CAPTURE_STDOUT),
+    )?;
+    let stderr = p.confirm(
+        "Capture stderr?",
+        cfg.global
+            .capture_stderr
+            .unwrap_or(config::DEFAULT_CAPTURE_STDERR),
+    )?;
+    let kill_grace = ask_opt_duration(p, "Kill grace (TERM→KILL window)", cfg.global.kill_grace)?;
 
     cfg.global.host_name = if host.trim().is_empty() {
         None
     } else {
         Some(host)
     };
-    cfg.global.capture_mode = Some(parse_capture_mode(modes[mi]));
+    cfg.global.capture_mode = Some(mode);
     cfg.global.capture_stdout = Some(stdout);
     cfg.global.capture_stderr = Some(stderr);
     cfg.global.kill_grace = kill_grace;
     Ok(())
 }
 
-// ----- retention & redaction -----
-
 fn configure_retention_redaction<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptResult<()> {
-    // Collect into locals, commit at the end so an Esc discards the section.
-    let max_age = ask_opt_duration(
-        p,
-        "Retention: max age (e.g. 30d)",
-        cfg.retention.max_age.map(|d| d.0),
-    )?;
-    let max_bytes = ask_opt_bytes(
+    let max_age = ask_opt_duration(p, "Retention: max age (e.g. 30d)", cfg.retention.max_age)?;
+    let max_bytes = ask_opt_parsed(
         p,
         "Retention: max bytes (e.g. 1GB)",
-        cfg.retention.max_bytes.map(|b| b.0),
+        cfg.retention.max_bytes,
+        |a| parse_bytes(a).map(ByteSize),
     )?;
 
+    // Both loops stop on a blank answer, which is also what an exhausted input
+    // stream gives.
     let mut literals = Vec::new();
     if p.confirm("Add redaction literal strings?", false)? {
         loop {
@@ -680,9 +601,6 @@ fn configure_retention_redaction<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptRe
                 break;
             }
             literals.push(s);
-            if p.at_eof() {
-                break;
-            }
         }
     }
     let mut regexes = Vec::new();
@@ -692,18 +610,13 @@ fn configure_retention_redaction<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptRe
                 if a.is_empty() {
                     Ok(())
                 } else {
-                    regex::Regex::new(a)
-                        .map(|_| ())
-                        .map_err(|e| format!("invalid regex: {e}"))
+                    Redactor::new(&[], &[a.to_string()], &[]).map(|_| ())
                 }
             })?;
             if s.is_empty() {
                 break;
             }
             regexes.push(s);
-            if p.at_eof() {
-                break;
-            }
         }
     }
 
@@ -722,13 +635,11 @@ fn configure_retention_redaction<U: Ui>(cfg: &mut Config, p: &mut U) -> PromptRe
     Ok(())
 }
 
-// ----- small prompt helpers -----
-
 fn slug_check(a: &str) -> Result<(), String> {
     if valid_slug(a) {
         Ok(())
     } else {
-        Err("must match ^[A-Za-z0-9._-]+$".into())
+        Err(format!("must match {SLUG_PATTERN}"))
     }
 }
 
@@ -742,105 +653,78 @@ fn ask_required<U: Ui>(p: &mut U, label: &str, default: Option<&str>) -> PromptR
     })
 }
 
-/// Optional free-text field: blank keeps the current value, `-` clears it.
+/// Pick one value of a `string_enum!` vocabulary (`T::ALL` with `T::NAMES`),
+/// with the cursor starting on `current`.
+fn select_from<U: Ui, T: Copy + PartialEq>(
+    p: &mut U,
+    question: &str,
+    all: &[T],
+    names: &[&str],
+    current: T,
+) -> PromptResult<T> {
+    let default = all.iter().position(|v| *v == current).unwrap_or(0);
+    Ok(all[p.select(question, names, default)?])
+}
+
+fn opt_hint(label: &str, has_current: bool) -> String {
+    if has_current {
+        format!("{label} (blank = keep, - = clear)")
+    } else {
+        format!("{label} (blank = none)")
+    }
+}
+
+fn opt_answer(ans: &str) -> Option<&str> {
+    (!ans.is_empty() && ans != "-").then_some(ans)
+}
+
+/// Optional field: blank keeps the current value (offered as the default),
+/// `-` clears it, anything else must satisfy `parse`.
+fn ask_opt_parsed<U: Ui, T>(
+    p: &mut U,
+    label: &str,
+    current: Option<impl Display>,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> PromptResult<Option<T>> {
+    let current = current.map(|c| c.to_string());
+    p.text_parsed(
+        &opt_hint(label, current.is_some()),
+        current.as_deref(),
+        |a| opt_answer(a).map(&parse).transpose(),
+    )
+}
+
 fn ask_opt_string<U: Ui>(
     p: &mut U,
     label: &str,
     current: Option<&str>,
 ) -> PromptResult<Option<String>> {
-    let hint = if current.is_some() {
-        format!("{label} (blank = keep, - = clear)")
-    } else {
-        format!("{label} (blank = none)")
-    };
-    let ans = p.text(&hint, current)?;
-    if ans == "-" || ans.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ans))
-    }
-}
-
-/// Like [`ask_opt_string`] but for secret values: the input is masked (via
-/// `Ui::secret`) and the current value is never echoed. Blank keeps the current
-/// value, `-` clears it.
-fn ask_opt_secret<U: Ui>(
-    p: &mut U,
-    label: &str,
-    current: Option<&str>,
-) -> PromptResult<Option<String>> {
-    let hint = if current.is_some() {
-        format!("{label} (blank = keep, - = clear)")
-    } else {
-        format!("{label} (blank = none)")
-    };
-    let ans = p.secret(&hint)?;
-    if current.is_some() && ans.is_empty() {
-        return Ok(current.map(str::to_string));
-    }
-    if ans == "-" || ans.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(ans))
-    }
+    ask_opt_parsed(p, label, current, |a| Ok(a.to_string()))
 }
 
 fn ask_opt_duration<U: Ui>(
     p: &mut U,
     label: &str,
-    current: Option<Duration>,
+    current: Option<Dur>,
 ) -> PromptResult<Option<Dur>> {
-    let cur = current.map(fmt_duration_toml);
-    let hint = if current.is_some() {
-        format!("{label} (blank = keep, - = clear)")
-    } else {
-        format!("{label} (blank = none)")
-    };
-    let ans = p.text_validated(&hint, cur.as_deref(), |a| {
-        if a.is_empty() || a == "-" {
-            Ok(())
-        } else {
-            parse_duration(a).map(|_| ())
-        }
-    })?;
-    if ans == "-" || ans.is_empty() {
-        Ok(None)
-    } else {
-        Ok(parse_duration(&ans).ok().map(Dur))
-    }
+    ask_opt_parsed(p, label, current, |a| parse_duration(a).map(Dur))
 }
 
-fn ask_opt_bytes<U: Ui>(
+/// Like [`ask_opt_string`] but for secret values: the input is masked (via
+/// `Ui::secret`) and the current value is never echoed, so it cannot be
+/// offered as a default — a blank answer keeps it here.
+fn ask_opt_secret<U: Ui>(
     p: &mut U,
     label: &str,
-    current: Option<u64>,
-) -> PromptResult<Option<ByteSize>> {
-    let cur = current.map(fmt_bytes_toml);
-    let hint = if current.is_some() {
-        format!("{label} (blank = keep, - = clear)")
+    current: Option<&str>,
+) -> PromptResult<Option<String>> {
+    let ans = p.secret(&opt_hint(label, current.is_some()))?;
+    let kept = if ans.is_empty() {
+        current
     } else {
-        format!("{label} (blank = none)")
+        opt_answer(&ans)
     };
-    let ans = p.text_validated(&hint, cur.as_deref(), |a| {
-        if a.is_empty() || a == "-" {
-            Ok(())
-        } else {
-            parse_bytes(a).map(|_| ())
-        }
-    })?;
-    if ans == "-" || ans.is_empty() {
-        Ok(None)
-    } else {
-        Ok(parse_bytes(&ans).ok().map(ByteSize))
-    }
-}
-
-fn reporter_names(cfg: &Config) -> Vec<String> {
-    cfg.discord
-        .keys()
-        .map(|n| format!("discord.{n}"))
-        .chain(cfg.smtp.keys().map(|n| format!("smtp.{n}")))
-        .collect()
+    Ok(kept.map(str::to_string))
 }
 
 fn event_defaults(current: Option<&[String]>, fallback: &[&str], names: &[&str]) -> Vec<bool> {
@@ -877,46 +761,6 @@ fn merge_events(idx: &[usize], names: &[&str], prior: Option<&[String]>) -> Vec<
     out
 }
 
-fn is_env_name(k: &str) -> bool {
-    !k.is_empty()
-        && k.bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn capture_mode_str(m: CaptureMode) -> &'static str {
-    match m {
-        CaptureMode::Capped => "capped",
-        CaptureMode::Full => "full",
-        CaptureMode::Off => "off",
-    }
-}
-
-fn parse_capture_mode(s: &str) -> CaptureMode {
-    match s {
-        "full" => CaptureMode::Full,
-        "off" => CaptureMode::Off,
-        _ => CaptureMode::Capped,
-    }
-}
-
-fn smtp_tls_str(t: SmtpTls) -> &'static str {
-    match t {
-        SmtpTls::Starttls => "starttls",
-        SmtpTls::Smtps => "smtps",
-        SmtpTls::None => "none",
-    }
-}
-
-fn parse_smtp_tls(s: &str) -> SmtpTls {
-    match s {
-        "smtps" => SmtpTls::Smtps,
-        "none" => SmtpTls::None,
-        _ => SmtpTls::Starttls,
-    }
-}
-
 /// Global aggregate-digest cadence (`[notify].digest`). Jobs that inherit this
 /// cadence share a reporter/host/window cohort. "off" is the schema default, so
 /// it is stored as `None` (an absent key) rather than an explicit
@@ -926,18 +770,13 @@ fn ask_global_digest<U: Ui>(
     current: Option<DigestPeriod>,
 ) -> PromptResult<Option<DigestPeriod>> {
     p.say("  One aggregate per eligible reporter, local host, cadence, and UTC window.")?;
-    let names: Vec<&str> = ALL_DIGEST_PERIODS.iter().map(|d| d.as_str()).collect();
-    let cur = current.unwrap_or(DigestPeriod::Off);
-    let di = ALL_DIGEST_PERIODS
-        .iter()
-        .position(|d| *d == cur)
-        .unwrap_or(0);
-    let sel = p.select(
+    let period = select_from(
+        p,
         "Aggregate digest of observed job executions (global default)?",
-        &names,
-        di,
+        DigestPeriod::ALL,
+        DigestPeriod::NAMES,
+        current.unwrap_or(DigestPeriod::Off),
     )?;
-    let period = ALL_DIGEST_PERIODS[sel];
     Ok((period != DigestPeriod::Off).then_some(period))
 }
 
@@ -952,23 +791,16 @@ fn ask_job_digest<U: Ui>(
         "  Use global to join its aggregate; off excludes this job; another cadence creates a separate cohort.",
     )?;
     let mut names = vec!["use global"];
-    names.extend(ALL_DIGEST_PERIODS.iter().map(|d| d.as_str()));
-    let di = match current {
-        None => 0,
-        Some(cur) => ALL_DIGEST_PERIODS
-            .iter()
-            .position(|d| *d == cur)
-            .map_or(0, |i| i + 1),
-    };
+    names.extend(DigestPeriod::NAMES);
+    let di = current
+        .and_then(|cur| DigestPeriod::ALL.iter().position(|d| *d == cur))
+        .map_or(0, |i| i + 1);
     let sel = p.select(
         "Aggregate digest cadence for this job? (use global = join global cohort)",
         &names,
         di,
     )?;
-    Ok(match sel {
-        0 => None,
-        n => Some(ALL_DIGEST_PERIODS[n - 1]),
-    })
+    Ok(sel.checked_sub(1).map(|i| DigestPeriod::ALL[i]))
 }
 
 fn backup_path(target: &Path) -> PathBuf {
@@ -977,504 +809,39 @@ fn backup_path(target: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-// ----- rendering -----
-
-/// Render a single-unit, `parse_duration`-parseable form (largest unit that
-/// divides the value evenly).
-fn fmt_duration_toml(d: Duration) -> String {
-    let ms = d.as_millis();
-    for (per, unit) in [
-        (86_400_000u128, "d"),
-        (3_600_000, "h"),
-        (60_000, "m"),
-        (1_000, "s"),
-    ] {
-        if ms != 0 && ms.is_multiple_of(per) {
-            return format!("{}{unit}", ms / per);
-        }
-    }
-    format!("{ms}ms")
-}
-
-/// Render a `parse_bytes`-parseable form, preferring round binary then decimal
-/// units, else bare bytes.
-fn fmt_bytes_toml(n: u64) -> String {
-    for (per, unit) in [(1u64 << 30, "GiB"), (1 << 20, "MiB"), (1 << 10, "KiB")] {
-        if n >= per && n.is_multiple_of(per) {
-            return format!("{}{unit}", n / per);
-        }
-    }
-    for (per, unit) in [(1_000_000_000u64, "GB"), (1_000_000, "MB"), (1_000, "KB")] {
-        if n >= per && n.is_multiple_of(per) {
-            return format!("{}{unit}", n / per);
-        }
-    }
-    n.to_string()
-}
-
-fn toml_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // TOML basic strings forbid raw control chars and raw U+007F (DEL).
-            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
-                out.push_str(&format!("\\u{:04X}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn toml_str_array(items: &[String]) -> String {
-    let inner: Vec<String> = items.iter().map(|s| toml_str(s)).collect();
-    format!("[{}]", inner.join(", "))
-}
-
-/// Render a name as a TOML key segment: bare when it is a valid bare key,
-/// otherwise quoted. `valid_slug` permits `.`, which is a key separator, so a
-/// name like `team.alpha` MUST be quoted or it becomes a nested table.
-fn toml_key(s: &str) -> String {
-    if !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
-        s.to_string()
-    } else {
-        toml_str(s)
-    }
-}
-
-fn push_table(out: &mut String, header: &str, lines: &[String]) {
-    if lines.is_empty() {
-        return;
-    }
-    out.push_str(&format!("\n[{header}]\n"));
-    for l in lines {
-        out.push_str(l);
-        out.push('\n');
-    }
-}
-
-/// Render the in-memory config back to TOML. Only set fields are emitted, so a
-/// round trip is value-lossless for everything the schema models (comments and
-/// any unknown keys are dropped — unknown keys are errors in `config validate`
-/// anyway).
-pub fn render_config(cfg: &Config) -> String {
-    let mut o = String::new();
-    o.push_str("# uatu configuration — generated by the interactive wizard.\n");
-    o.push_str(
-        "# Re-run `uatu config wizard` to edit, or hand-edit and run `uatu config validate`.\n",
-    );
-
-    let g = &cfg.global;
-    let mut lines = Vec::new();
-    if let Some(v) = &g.data_dir {
-        lines.push(format!("data_dir = {}", toml_str(v)));
-    }
-    if let Some(v) = &g.host_name {
-        lines.push(format!("host_name = {}", toml_str(v)));
-    }
-    if let Some(v) = g.capture_stdout {
-        lines.push(format!("capture_stdout = {v}"));
-    }
-    if let Some(v) = g.capture_stderr {
-        lines.push(format!("capture_stderr = {v}"));
-    }
-    if let Some(v) = g.capture_mode {
-        lines.push(format!("capture_mode = {}", toml_str(capture_mode_str(v))));
-    }
-    if let Some(v) = g.capture_head_bytes {
-        lines.push(format!(
-            "capture_head_bytes = {}",
-            toml_str(&fmt_bytes_toml(v.0))
-        ));
-    }
-    if let Some(v) = g.capture_tail_bytes {
-        lines.push(format!(
-            "capture_tail_bytes = {}",
-            toml_str(&fmt_bytes_toml(v.0))
-        ));
-    }
-    if let Some(v) = g.min_free_bytes {
-        lines.push(format!(
-            "min_free_bytes = {}",
-            toml_str(&fmt_bytes_toml(v.0))
-        ));
-    }
-    if let Some(v) = g.kill_grace {
-        lines.push(format!(
-            "kill_grace = {}",
-            toml_str(&fmt_duration_toml(v.0))
-        ));
-    }
-    push_table(&mut o, "global", &lines);
-
-    let r = &cfg.retention;
-    let mut lines = Vec::new();
-    if let Some(v) = r.max_age {
-        lines.push(format!("max_age = {}", toml_str(&fmt_duration_toml(v.0))));
-    }
-    if let Some(v) = r.max_bytes {
-        lines.push(format!("max_bytes = {}", toml_str(&fmt_bytes_toml(v.0))));
-    }
-    push_table(&mut o, "retention", &lines);
-
-    let l = &cfg.log;
-    let mut lines = Vec::new();
-    if let Some(v) = &l.path {
-        lines.push(format!("path = {}", toml_str(v)));
-    }
-    if let Some(v) = l.max_bytes {
-        lines.push(format!("max_bytes = {}", toml_str(&fmt_bytes_toml(v.0))));
-    }
-    if let Some(v) = &l.trim {
-        lines.push(format!("trim = {}", toml_str(v)));
-    }
-    push_table(&mut o, "log", &lines);
-
-    let mut lines = Vec::new();
-    if !cfg.redaction.literals.is_empty() {
-        lines.push(format!(
-            "literals = {}",
-            toml_str_array(&cfg.redaction.literals)
-        ));
-    }
-    if !cfg.redaction.regex.is_empty() {
-        lines.push(format!("regex = {}", toml_str_array(&cfg.redaction.regex)));
-    }
-    push_table(&mut o, "redaction", &lines);
-
-    let n = &cfg.notify;
-    let mut lines = Vec::new();
-    if let Some(v) = &n.events {
-        lines.push(format!("events = {}", toml_str_array(v)));
-    }
-    if let Some(v) = &n.reporters {
-        lines.push(format!("reporters = {}", toml_str_array(v)));
-    }
-    if let Some(v) = n.failure_output {
-        lines.push(format!("failure_output = {v}"));
-    }
-    if let Some(v) = n.digest {
-        lines.push(format!("digest = {}", toml_str(v.as_str())));
-    }
-    push_table(&mut o, "notify", &lines);
-
-    for (name, d) in &cfg.discord {
-        let mut lines = vec![format!("webhook_url = {}", toml_str(&d.webhook_url))];
-        if let Some(v) = d.max_message_chars {
-            lines.push(format!("max_message_chars = {v}"));
-        }
-        if let Some(v) = &d.events {
-            lines.push(format!("events = {}", toml_str_array(v)));
-        }
-        push_table(
-            &mut o,
-            &format!("reporters.discord.{}", toml_key(name)),
-            &lines,
-        );
-    }
-
-    for (name, s) in &cfg.smtp {
-        let mut lines = vec![format!("host = {}", toml_str(&s.host))];
-        if let Some(v) = s.port {
-            lines.push(format!("port = {v}"));
-        }
-        if let Some(v) = s.tls {
-            lines.push(format!("tls = {}", toml_str(smtp_tls_str(v))));
-        }
-        if let Some(v) = &s.username {
-            lines.push(format!("username = {}", toml_str(v)));
-        }
-        if let Some(v) = &s.password {
-            lines.push(format!("password = {}", toml_str(v)));
-        }
-        lines.push(format!("from = {}", toml_str(&s.from)));
-        if !s.recipients.is_empty() {
-            lines.push(format!("recipients = {}", toml_str_array(&s.recipients)));
-        }
-        if let Some(v) = s.max_message_chars {
-            lines.push(format!("max_message_chars = {v}"));
-        }
-        if let Some(v) = &s.events {
-            lines.push(format!("events = {}", toml_str_array(v)));
-        }
-        push_table(
-            &mut o,
-            &format!("reporters.smtp.{}", toml_key(name)),
-            &lines,
-        );
-    }
-
-    for (name, j) in &cfg.jobs {
-        let mut lines = Vec::new();
-        if let Some(v) = &j.cwd {
-            lines.push(format!("cwd = {}", toml_str(v)));
-        }
-        if !j.env.is_empty() {
-            let inner: Vec<String> = j
-                .env
-                .iter()
-                .map(|(k, val)| format!("{k} = {}", toml_str(val)))
-                .collect();
-            lines.push(format!("env = {{ {} }}", inner.join(", ")));
-        }
-        if let Some(v) = j.timeout {
-            lines.push(format!("timeout = {}", toml_str(&fmt_duration_toml(v.0))));
-        }
-        if let Some(v) = j.expected_duration {
-            lines.push(format!(
-                "expected_duration = {}",
-                toml_str(&fmt_duration_toml(v.0))
-            ));
-        }
-        if let Some(v) = &j.schedule_label {
-            lines.push(format!("schedule_label = {}", toml_str(v)));
-        }
-        if let Some(v) = &j.reporters {
-            lines.push(format!("reporters = {}", toml_str_array(v)));
-        }
-        if let Some(v) = &j.events {
-            lines.push(format!("events = {}", toml_str_array(v)));
-        }
-        if let Some(v) = j.capture_stdout {
-            lines.push(format!("capture_stdout = {v}"));
-        }
-        if let Some(v) = j.capture_stderr {
-            lines.push(format!("capture_stderr = {v}"));
-        }
-        if let Some(v) = j.capture_mode {
-            lines.push(format!("capture_mode = {}", toml_str(capture_mode_str(v))));
-        }
-        if let Some(v) = j.capture_head_bytes {
-            lines.push(format!(
-                "capture_head_bytes = {}",
-                toml_str(&fmt_bytes_toml(v.0))
-            ));
-        }
-        if let Some(v) = j.capture_tail_bytes {
-            lines.push(format!(
-                "capture_tail_bytes = {}",
-                toml_str(&fmt_bytes_toml(v.0))
-            ));
-        }
-        if let Some(v) = j.kill_grace {
-            lines.push(format!(
-                "kill_grace = {}",
-                toml_str(&fmt_duration_toml(v.0))
-            ));
-        }
-        if let Some(v) = j.failure_output {
-            lines.push(format!("failure_output = {v}"));
-        }
-        if let Some(v) = j.digest {
-            lines.push(format!("digest = {}", toml_str(v.as_str())));
-        }
-        push_table(&mut o, &format!("jobs.{}", toml_key(name)), &lines);
-    }
-
-    o
+/// Comments and unknown keys of an edited file are not carried over (unknown
+/// keys are errors in `config validate` anyway).
+fn render_config(cfg: &Config) -> String {
+    format!(
+        "# uatu configuration — generated by the interactive wizard.\n\
+         # Re-run `uatu config wizard` to edit, or hand-edit and run `uatu config validate`.\n\
+         \n{}",
+        cfg.to_toml()
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
-    fn reparse(text: &str) -> (Config, Vec<String>, Option<String>) {
-        let doc: toml::Value = toml::from_str(text).expect("rendered TOML must parse");
-        let mut warnings = config::unknown_keys(&doc);
-        let mut redaction_invalid = None;
-        let cfg = config::test_parse_tables(&doc, &mut warnings, &mut redaction_invalid);
-        (cfg, warnings, redaction_invalid)
+    fn reparse(text: &str) -> config::Parsed {
+        config::parse_document(&toml::from_str(text).expect("rendered TOML must parse"))
     }
 
-    #[test]
-    fn duration_and_bytes_render_round_trip() {
-        for ms in [1u64, 999, 1_000, 90_000, 3_600_000, 86_400_000] {
-            let s = fmt_duration_toml(Duration::from_millis(ms));
-            assert_eq!(
-                parse_duration(&s).unwrap(),
-                Duration::from_millis(ms),
-                "{s}"
-            );
-        }
-        for n in [
-            0u64,
-            512,
-            1_024,
-            65_536,
-            1 << 20,
-            100_000_000,
-            1_000_000_000,
-            123_457,
-        ] {
-            let s = fmt_bytes_toml(n);
-            assert_eq!(parse_bytes(&s).unwrap(), n, "{s}");
-        }
+    fn assert_saves_losslessly(cfg: &Config) {
+        let rendered = render_config(cfg);
+        let back = reparse(&rendered);
+        assert_eq!(back.warnings, Vec::<String>::new(), "rendered:\n{rendered}");
+        assert!(back.redaction_invalid.is_none(), "rendered:\n{rendered}");
+        assert_eq!(&back.config, cfg, "rendered:\n{rendered}");
     }
 
-    #[test]
-    fn toml_key_quotes_only_when_needed() {
-        assert_eq!(toml_key("ops"), "ops");
-        assert_eq!(toml_key("nightly-backup_1"), "nightly-backup_1");
-        assert_eq!(toml_key("team.alpha"), "\"team.alpha\"");
-    }
-
-    #[test]
-    fn dotted_reporter_and_job_names_round_trip() {
-        let mut cfg = Config::default();
-        cfg.discord.insert(
-            "team.alpha".into(),
-            DiscordCfg {
-                webhook_url: "https://discord.com/api/webhooks/1/x".into(),
-                max_message_chars: None,
-                events: None,
-            },
-        );
-        cfg.jobs.insert(
-            "web.api".into(),
-            JobCfg {
-                schedule_label: Some("hourly".into()),
-                ..Default::default()
-            },
-        );
-        let (parsed, warnings, _) = reparse(&render_config(&cfg));
-        assert_eq!(warnings, Vec::<String>::new());
-        assert!(
-            parsed.discord.contains_key("team.alpha"),
-            "dotted reporter survives"
-        );
-        assert!(parsed.jobs.contains_key("web.api"), "dotted job survives");
-    }
-
-    #[test]
-    fn control_chars_including_del_are_escaped() {
-        let mut cfg = Config::default();
-        cfg.redaction.literals = vec!["secret\u{7f}tail".into(), "a\u{1}b".into()];
-        let rendered = render_config(&cfg);
-        assert!(rendered.contains("\\u007F"), "DEL escaped:\n{rendered}");
-        let (parsed, warnings, _) = reparse(&rendered);
-        assert!(warnings.is_empty());
-        assert_eq!(parsed.redaction.literals[0], "secret\u{7f}tail");
-    }
-
-    #[test]
-    fn render_round_trips_a_full_config() {
-        let mut cfg = Config::default();
-        cfg.global.host_name = Some("prod-1".into());
-        cfg.global.capture_mode = Some(CaptureMode::Capped);
-        cfg.global.capture_head_bytes = Some(ByteSize(65_536));
-        cfg.global.kill_grace = Some(Dur(Duration::from_secs(45)));
-        cfg.retention.max_age = Some(Dur(Duration::from_secs(30 * 86_400)));
-        cfg.retention.max_bytes = Some(ByteSize(1_000_000_000));
-        cfg.redaction.literals = vec!["s3cret".into()];
-        cfg.redaction.regex = vec![r"password=\S+".into()];
-        cfg.notify.events = Some(vec!["failure".into(), "recovery".into()]);
-        cfg.notify.reporters = Some(vec!["discord.default".into(), "smtp.ops".into()]);
-        cfg.notify.failure_output = Some(true);
-        cfg.notify.digest = Some(DigestPeriod::Daily);
-        cfg.discord.insert(
-            "default".into(),
-            DiscordCfg {
-                webhook_url: "https://discord.com/api/webhooks/1/\"abc\"".into(),
-                max_message_chars: Some(3500),
-                events: Some(vec!["failure".into()]),
-            },
-        );
-        cfg.smtp.insert(
-            "ops".into(),
-            SmtpCfg {
-                host: "smtp.example.com".into(),
-                port: Some(587),
-                tls: Some(SmtpTls::Starttls),
-                username: Some("uatu@example.com".into()),
-                password: Some("pw\\with\\slashes".into()),
-                from: "uatu@example.com".into(),
-                recipients: vec!["ops@example.com".into(), "oncall@example.com".into()],
-                max_message_chars: None,
-                events: Some(vec!["failure".into(), "recovery".into()]),
-            },
-        );
-        let mut env = BTreeMap::new();
-        env.insert("RUST_LOG".to_string(), "info".to_string());
-        cfg.jobs.insert(
-            "nightly-backup".into(),
-            JobCfg {
-                cwd: Some("/srv/app".into()),
-                env,
-                timeout: Some(Dur(Duration::from_secs(7200))),
-                expected_duration: Some(Dur(Duration::from_secs(2700))),
-                schedule_label: Some("nightly at 02:00".into()),
-                reporters: Some(vec!["discord.default".into()]),
-                events: Some(vec!["failure".into(), "recovery".into()]),
-                digest: Some(DigestPeriod::Weekly),
-                ..Default::default()
-            },
-        );
-
-        let rendered = render_config(&cfg);
-        let (parsed, warnings, redaction_invalid) = reparse(&rendered);
-        assert_eq!(warnings, Vec::<String>::new(), "rendered:\n{rendered}");
-        assert!(redaction_invalid.is_none());
-
-        assert_eq!(parsed.global.host_name.as_deref(), Some("prod-1"));
-        assert_eq!(parsed.global.capture_head_bytes.map(|b| b.0), Some(65_536));
-        assert_eq!(
-            parsed.global.kill_grace.map(|d| d.0),
-            Some(Duration::from_secs(45))
-        );
-        assert_eq!(
-            parsed.retention.max_age.map(|d| d.0),
-            Some(Duration::from_secs(30 * 86_400))
-        );
-        assert_eq!(parsed.redaction.literals, vec!["s3cret".to_string()]);
-        assert_eq!(parsed.redaction.regex, vec![r"password=\S+".to_string()]);
-        assert_eq!(
-            parsed.notify.events,
-            Some(vec!["failure".into(), "recovery".into()])
-        );
-        assert_eq!(parsed.notify.digest, Some(DigestPeriod::Daily));
-        let d = parsed.discord.get("default").unwrap();
-        assert_eq!(d.webhook_url, "https://discord.com/api/webhooks/1/\"abc\"");
-        assert_eq!(d.max_message_chars, Some(3500));
-        let s = parsed.smtp.get("ops").unwrap();
-        assert_eq!(s.password.as_deref(), Some("pw\\with\\slashes"));
-        assert_eq!(s.recipients.len(), 2);
-        let j = parsed.jobs.get("nightly-backup").unwrap();
-        assert_eq!(j.cwd.as_deref(), Some("/srv/app"));
-        assert_eq!(j.env.get("RUST_LOG").map(String::as_str), Some("info"));
-        assert_eq!(j.timeout.map(|d| d.0), Some(Duration::from_secs(7200)));
-        assert_eq!(j.digest, Some(DigestPeriod::Weekly));
-    }
-
-    #[test]
-    fn empty_config_renders_to_valid_header_only() {
-        let rendered = render_config(&Config::default());
-        let (parsed, warnings, _) = reparse(&rendered);
-        assert!(warnings.is_empty());
-        assert!(parsed.discord.is_empty() && parsed.smtp.is_empty() && parsed.jobs.is_empty());
-        assert!(
-            !rendered.contains("\n["),
-            "no tables for an empty config:\n{rendered}"
-        );
-    }
-
-    /// Drive the whole wizard with a scripted answer stream and inspect the
-    /// resulting config + outcome.
     fn drive(script: &str) -> (Config, bool) {
         let mut cfg = Config::default();
         let mut p = LinePrompt::new(script.as_bytes(), Vec::new());
-        let outcome = run_wizard(&mut cfg, &mut p).expect("wizard io");
-        let send_test = matches!(outcome, Outcome::Save { send_test: true });
+        let Outcome::Save { send_test } = run_wizard(&mut cfg, &mut p).expect("wizard io") else {
+            panic!("the script must end in a save, not a quit");
+        };
         (cfg, send_test)
     }
 
@@ -1538,10 +905,7 @@ n
         );
         assert!(!send_test, "declined the test send");
 
-        // And the produced config is renderable + parses clean.
-        let (_, warnings, redaction_invalid) = reparse(&render_config(&cfg));
-        assert!(warnings.is_empty());
-        assert!(redaction_invalid.is_none());
+        assert_saves_losslessly(&cfg);
     }
 
     #[test]
@@ -1595,38 +959,30 @@ n
             "per-job digest override is set"
         );
 
-        let (parsed, warnings, redaction_invalid) = reparse(&render_config(&cfg));
-        assert_eq!(warnings, Vec::<String>::new());
-        assert!(redaction_invalid.is_none());
-        assert_eq!(parsed.notify.digest, Some(DigestPeriod::Daily));
-        assert_eq!(
-            parsed.jobs.get("backup").and_then(|j| j.digest),
-            Some(DigestPeriod::Weekly)
-        );
+        assert_saves_losslessly(&cfg);
     }
 
     #[test]
-    fn merge_events_carries_through_undisplayable_events() {
-        // The routing menu (routing_event_names) cannot show `digest`; a prior
-        // config that listed it must keep it rather than have it silently dropped.
-        let names = routing_event_names();
-        let prior = vec!["success".to_string(), "digest".to_string()];
-        let merged = merge_events(&[1], &names, Some(&prior));
-        assert_eq!(merged, vec!["failure".to_string(), "digest".to_string()]);
-        // No prior, no carry-through; deselecting a displayable event drops it.
-        assert_eq!(merge_events(&[0], &names, None), vec!["success"]);
+    fn wizard_edit_keeps_undisplayable_events_and_drops_unknown_ones() {
+        // The routing menu cannot show `digest`, so clearing every menu item
+        // must still keep it. 2=notify: events "none"; failure_output and
+        // digest-cadence defaults (no reporters, so that question is skipped).
+        // 6=save.
+        let mut cfg = Config::default();
+        cfg.notify.events = Some(vec!["success".into(), "digest".into()]);
+        let mut p = LinePrompt::new(&b"2\nnone\n\n\n6\n"[..], Vec::new());
+        run_wizard(&mut cfg, &mut p).expect("wizard");
+        assert_eq!(cfg.notify.events, Some(vec!["digest".to_string()]));
+
+        // Re-emitting a typo'd event would make the rewritten config fail
+        // `config validate`. Same walk, selecting only failure (2).
+        let mut cfg = Config::default();
+        cfg.notify.events = Some(vec!["failrue".into(), "digest".into()]);
+        let mut p = LinePrompt::new(&b"2\n2\n\n\n6\n"[..], Vec::new());
+        run_wizard(&mut cfg, &mut p).expect("wizard");
         assert_eq!(
-            merge_events(&[], &names, Some(&prior)),
-            vec!["digest".to_string()],
-            "an undisplayable event survives even when all menu items are cleared"
-        );
-        // An unknown (typo'd) prior event is dropped, not re-emitted — keeping
-        // it would make the rewritten config fail `config validate`.
-        let typo = vec!["failrue".to_string(), "digest".to_string()];
-        assert_eq!(
-            merge_events(&[1], &names, Some(&typo)),
-            vec!["failure".to_string(), "digest".to_string()],
-            "invalid event names are not carried through"
+            cfg.notify.events,
+            Some(vec!["failure".to_string(), "digest".to_string()])
         );
     }
 
@@ -1731,15 +1087,11 @@ n
     }
 
     #[test]
-    fn wizard_quit_discards_everything() {
-        let (cfg, _) = {
-            let mut cfg = Config::default();
-            let mut p = LinePrompt::new(&b"7\n"[..], Vec::new());
-            let outcome = run_wizard(&mut cfg, &mut p).unwrap();
-            assert!(matches!(outcome, Outcome::Quit));
-            (cfg, ())
-        };
-        assert!(cfg.discord.is_empty() && cfg.smtp.is_empty());
+    fn quit_choice_returns_the_quit_outcome() {
+        let mut cfg = Config::default();
+        let mut p = LinePrompt::new(&b"7\n"[..], Vec::new());
+        let outcome = run_wizard(&mut cfg, &mut p).unwrap();
+        assert!(matches!(outcome, Outcome::Quit));
     }
 
     #[test]
@@ -1751,8 +1103,50 @@ n
         assert!(!send_test);
     }
 
+    #[test]
+    fn input_ending_mid_reporter_drops_it_and_still_saves() {
+        // Reporters → Discord → name given, then an invalid URL and EOF: no
+        // valid URL can arrive, so the half-entered reporter is discarded and
+        // the menus fall through to save.
+        let (cfg, send_test) = drive("1\n1\ndefault\nnot-a-url\n");
+        assert!(cfg.discord.is_empty(), "no reporter without a valid URL");
+        assert!(cfg.notify.reporters.is_none());
+        assert!(!send_test);
+        // Reporters → SMTP → name and host, then EOF before port/from/recipients.
+        let (cfg, _) = drive("1\n2\nops\nsmtp.example.com\n");
+        assert!(cfg.smtp.is_empty(), "no reporter without from/recipients");
+    }
+
+    #[test]
+    fn smtp_port_defaults_to_the_chosen_tls_mode() {
+        // Reporters → SMTP "ops" → host → smtps (option 2) → port left blank →
+        // no username → from → recipients → no event restriction → done → save.
+        let (cfg, _) = drive(
+            "1\n2\nops\nsmtp.example.com\n2\n\n\nops@example.com\nops@example.com\nn\n3\n6\nn\n",
+        );
+        assert_eq!(cfg.smtp["ops"].tls, Some(SmtpTls::Smtps));
+        assert_eq!(cfg.smtp["ops"].port, Some(465));
+    }
+
+    #[test]
+    fn input_ending_while_editing_a_reporter_keeps_its_values() {
+        let mut cfg = Config::default();
+        cfg.discord.insert(
+            "default".into(),
+            DiscordCfg {
+                webhook_url: "https://discord.com/api/webhooks/1/abc".into(),
+                max_message_chars: Some(1000),
+                events: None,
+            },
+        );
+        let before = cfg.discord.clone();
+        let mut p = LinePrompt::new(&b"1\n1\n"[..], Vec::new());
+        run_wizard(&mut cfg, &mut p).expect("wizard");
+        assert_eq!(cfg.discord, before);
+    }
+
     /// A `Ui` driven by a fixed list of responses, so cancel/abort can be
-    /// injected at an exact prompt (the line backend never cancels).
+    /// injected at an exact prompt (the line backend cannot produce them on demand).
     enum Resp {
         Sel(usize),
         Multi(Vec<usize>),
@@ -1820,8 +1214,6 @@ n
 
     #[test]
     fn esc_in_a_section_discards_edits_and_returns_to_menu() {
-        // Enter Global settings, answer the host prompt, then Esc — the section
-        // must commit nothing — then Save from the hub.
         let mut cfg = Config::default();
         let mut ui = ScriptUi::new(vec![
             Resp::Sel(3),         // hub: Global & capture settings
@@ -1831,7 +1223,6 @@ n
         ]);
         let outcome = run_wizard(&mut cfg, &mut ui).expect("wizard");
         assert!(matches!(outcome, Outcome::Save { .. }));
-        // The host we typed was discarded along with the cancelled section.
         assert!(
             cfg.global.host_name.is_none(),
             "partial edit must be discarded"

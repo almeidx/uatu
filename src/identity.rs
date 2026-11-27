@@ -5,26 +5,32 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecMode {
-    Direct,
-    Shell,
-}
-
-impl ExecMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            ExecMode::Direct => "direct",
-            ExecMode::Shell => "shell",
-        }
+crate::util::string_enum! {
+    pub enum ExecMode ("execution mode") {
+        Direct => "direct",
+        Shell => "shell",
     }
 }
 
-/// `--name` must match `^[A-Za-z0-9._-]+$`.
+/// What a job name (`--name`, `[jobs.<name>]`) must match. Reporter names are
+/// not validated against it; the wizard only restricts the ones it creates.
+pub const SLUG_PATTERN: &str = "^[A-Za-z0-9._-]+$";
+
+fn slug_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
 pub fn valid_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    !s.is_empty() && s.chars().all(slug_char)
+}
+
+/// `--name` value parser.
+pub fn parse_job_name(s: &str) -> Result<String, String> {
+    if valid_slug(s) {
+        Ok(s.to_string())
+    } else {
+        Err(format!("invalid job name {s:?}: must match {SLUG_PATTERN}"))
+    }
 }
 
 /// Inferred identity: stable short hash over Unix uid, resolved cwd,
@@ -58,7 +64,7 @@ pub fn infer_job_id(uid: u32, cwd: &Path, mode: ExecMode, argv: &[String]) -> (S
         hasher.update(arg.as_bytes());
     }
     let digest = hasher.finalize();
-    let hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect(); // 12 hex chars
+    let hash: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
 
     (format!("{basename}-{hash}"), basename)
 }
@@ -66,13 +72,7 @@ pub fn infer_job_id(uid: u32, cwd: &Path, mode: ExecMode, argv: &[String]) -> (S
 fn sanitize_basename(raw: &str) -> String {
     let s: String = raw
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
+        .map(|c| if slug_char(c) { c } else { '-' })
         .collect();
     if s.is_empty() { "cmd".to_string() } else { s }
 }

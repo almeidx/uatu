@@ -20,10 +20,16 @@ webhook_url = "{url}"
     )
 }
 
-fn make_digest_cohorts_due(db: &uatu::db::Db) {
+/// A webhook URL whose connections are refused at once. Port 1 (tcpmux) is
+/// privileged and unbound; an ephemeral port that was bound and released
+/// could be handed to a parallel test's fake server.
+fn refused_webhook_url(token: &str) -> String {
+    format!("http://127.0.0.1:1/api/webhooks/1/{token}")
+}
+
+fn make_digest_cohorts_due(sql: &rusqlite::Connection) {
     let due = uatu::util::now_ms() - 1_000;
-    let updated = db
-        .conn
+    let updated = sql
         .execute(
             "UPDATE digest_cohorts SET next_attempt_ms=?1 WHERE state='queued'",
             rusqlite::params![due],
@@ -32,9 +38,8 @@ fn make_digest_cohorts_due(db: &uatu::db::Db) {
     assert!(updated > 0, "expected at least one queued digest cohort");
 }
 
-fn merge_digest_memberships_into_one_test_cohort(db: &uatu::db::Db) {
-    let (cohort_id, start, end): (i64, i64, i64) = db
-        .conn
+fn merge_digest_memberships_into_one_test_cohort(sql: &rusqlite::Connection) {
+    let (cohort_id, start, end): (i64, i64, i64) = sql
         .query_row(
             r#"SELECT id, digest_start_ms, digest_end_ms
 FROM digest_cohorts ORDER BY id LIMIT 1"#,
@@ -42,20 +47,18 @@ FROM digest_cohorts ORDER BY id LIMIT 1"#,
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    db.conn
-        .execute(
-            r#"UPDATE deliveries
+    sql.execute(
+        r#"UPDATE deliveries
 SET digest_cohort_id=?1, digest_start_ms=?2, digest_end_ms=?3
 WHERE event='digest'"#,
-            rusqlite::params![cohort_id, start, end],
-        )
-        .unwrap();
-    db.conn
-        .execute(
-            "DELETE FROM digest_cohorts WHERE id != ?1",
-            rusqlite::params![cohort_id],
-        )
-        .unwrap();
+        rusqlite::params![cohort_id, start, end],
+    )
+    .unwrap();
+    sql.execute(
+        "DELETE FROM digest_cohorts WHERE id != ?1",
+        rusqlite::params![cohort_id],
+    )
+    .unwrap();
 }
 
 #[test]
@@ -77,10 +80,8 @@ fn discord_receives_expected_embed_payload() {
         desc.contains("started: <t:"),
         "Discord timestamp markup: {desc}"
     );
-    // Delivery row is `delivered`.
-    let db = env.db();
-    let row: String = db
-        .conn
+    let sql = env.sql();
+    let row: String = sql
         .query_row("SELECT state FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(row, "delivered");
@@ -260,9 +261,8 @@ webhook_url = "{}"
     env.run_ok(&["run", "--name", "digest-beta", "--", "true"]);
     assert_eq!(server.hit_count(), 0, "successes are queued for digest");
 
-    let db = env.db();
-    let queued_digest_rows: i64 = db
-        .conn
+    let sql = env.sql();
+    let queued_digest_rows: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='digest' AND digest_period='hourly' AND state='queued'",
             [],
@@ -270,7 +270,7 @@ webhook_url = "{}"
         )
         .unwrap();
     assert_eq!(queued_digest_rows, 2);
-    drop(db);
+    drop(sql);
 
     let (code, _, _) = env.run_code(&["run", "--name", "digest-beta", "--", "false"]);
     assert_eq!(code, 1);
@@ -278,9 +278,9 @@ webhook_url = "{}"
     assert_eq!(server.embed(0)["title"], "FAILURE: digest-beta");
 
     {
-        let db = env.db();
-        merge_digest_memberships_into_one_test_cohort(&db);
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        merge_digest_memberships_into_one_test_cohort(&sql);
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
@@ -308,9 +308,8 @@ webhook_url = "{}"
         "the job with a problem is listed first: {desc}"
     );
 
-    let db = env.db();
-    let delivered_digest_rows: i64 = db
-        .conn
+    let sql = env.sql();
+    let delivered_digest_rows: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='digest' AND digest_period='hourly' AND state='delivered'",
             [],
@@ -342,8 +341,8 @@ digest = "off"
 
     env.run_ok(&["run", "--name", "first", "--", "true"]);
     {
-        let db = env.db();
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        make_digest_cohorts_due(&sql);
     }
 
     let (code, _, _) = env.run_code(&["run", "--name", "failed", "--", "false"]);
@@ -378,9 +377,8 @@ webhook_url = "{}"
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
 
-    let db = env.db();
-    let memberships: i64 = db
-        .conn
+    let sql = env.sql();
+    let memberships: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='digest' AND job_id='budgeted-digest'",
             [],
@@ -411,17 +409,16 @@ webhook_url = "{}"
     env.run_ok(&["run", "--name", "aggregate-a", "--", "true"]);
     env.run_ok(&["run", "--name", "aggregate-b", "--", "true"]);
     {
-        let db = env.db();
-        merge_digest_memberships_into_one_test_cohort(&db);
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        merge_digest_memberships_into_one_test_cohort(&sql);
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1, "one failed aggregate attempt");
     {
-        let db = env.db();
-        let (queued, attempts, retry_times): (i64, i64, i64) = db
-            .conn
+        let sql = env.sql();
+        let (queued, attempts, retry_times): (i64, i64, i64) = sql
             .query_row(
                 "SELECT COUNT(*), SUM(attempt_count), COUNT(DISTINCT next_attempt_ms) FROM deliveries WHERE event='digest' AND state='queued'",
                 [],
@@ -431,7 +428,7 @@ webhook_url = "{}"
         assert_eq!(queued, 2, "both jobs remain queued after one failure");
         assert_eq!(attempts, 2, "each group member records the attempt");
         assert_eq!(retry_times, 1, "the group shares one retry time");
-        make_digest_cohorts_due(&db);
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
@@ -442,9 +439,8 @@ webhook_url = "{}"
     assert!(desc.contains("**aggregate-a**"), "{desc}");
     assert!(desc.contains("**aggregate-b**"), "{desc}");
 
-    let db = env.db();
-    let delivered: i64 = db
-        .conn
+    let sql = env.sql();
+    let delivered: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='digest' AND state='delivered'",
             [],
@@ -473,25 +469,23 @@ webhook_url = "{}"
     env.run_ok(&["run", "--name", "retry-a", "--", "true"]);
     env.run_ok(&["run", "--name", "retry-b", "--", "true"]);
     {
-        let db = env.db();
-        merge_digest_memberships_into_one_test_cohort(&db);
+        let sql = env.sql();
+        merge_digest_memberships_into_one_test_cohort(&sql);
         let now = uatu::util::now_ms();
         let due = now - 1_000;
         let later = now + 60_000;
-        db.conn
-            .execute(
-                r#"UPDATE deliveries
+        sql.execute(
+            r#"UPDATE deliveries
 SET next_attempt_ms=CASE job_id WHEN 'retry-a' THEN ?1 ELSE ?2 END
 WHERE event='digest'"#,
-                rusqlite::params![due, later],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "UPDATE digest_cohorts SET next_attempt_ms=?1 WHERE state='queued'",
-                rusqlite::params![later],
-            )
-            .unwrap();
+            rusqlite::params![due, later],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE digest_cohorts SET next_attempt_ms=?1 WHERE state='queued'",
+            rusqlite::params![later],
+        )
+        .unwrap();
     }
 
     env.run_ok(&["flush"]);
@@ -502,8 +496,8 @@ WHERE event='digest'"#,
     );
 
     {
-        let db = env.db();
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        make_digest_cohorts_due(&sql);
     }
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1, "the cohort produces one message");
@@ -511,9 +505,8 @@ WHERE event='digest'"#,
     assert!(desc.contains("**retry-a**"), "{desc}");
     assert!(desc.contains("**retry-b**"), "{desc}");
 
-    let db = env.db();
-    let delivered: i64 = db
-        .conn
+    let sql = env.sql();
+    let delivered: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='digest' AND state='delivered'",
             [],
@@ -521,7 +514,7 @@ WHERE event='digest'"#,
         )
         .unwrap();
     assert_eq!(delivered, 2, "all current members share the outcome");
-    drop(db);
+    drop(sql);
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1, "the cohort is not delivered twice");
 }
@@ -552,9 +545,8 @@ webhook_url = "{}"
     env.run_ok(&["run", "--name", "host-b-job", "--", "true"]);
 
     {
-        let db = env.db();
-        let (start, end): (i64, i64) = db
-            .conn
+        let sql = env.sql();
+        let (start, end): (i64, i64) = sql
             .query_row(
                 "SELECT digest_start_ms, digest_end_ms FROM digest_cohorts ORDER BY id LIMIT 1",
                 [],
@@ -563,20 +555,17 @@ webhook_url = "{}"
             .unwrap();
         // Pin an identical window even if this test happened to straddle an
         // hour boundary; host must be the only cohort-identity difference.
-        db.conn
-            .execute(
-                "UPDATE digest_cohorts SET digest_start_ms=?1, digest_end_ms=?2",
-                rusqlite::params![start, end],
-            )
-            .unwrap();
-        db.conn
-            .execute(
-                "UPDATE deliveries SET digest_start_ms=?1, digest_end_ms=?2 WHERE event='digest'",
-                rusqlite::params![start, end],
-            )
-            .unwrap();
-        let identities: Vec<(String, i64, i64)> = db
-            .conn
+        sql.execute(
+            "UPDATE digest_cohorts SET digest_start_ms=?1, digest_end_ms=?2",
+            rusqlite::params![start, end],
+        )
+        .unwrap();
+        sql.execute(
+            "UPDATE deliveries SET digest_start_ms=?1, digest_end_ms=?2 WHERE event='digest'",
+            rusqlite::params![start, end],
+        )
+        .unwrap();
+        let identities: Vec<(String, i64, i64)> = sql
             .prepare(
                 "SELECT host, digest_start_ms, digest_end_ms FROM digest_cohorts ORDER BY host",
             )
@@ -592,7 +581,7 @@ webhook_url = "{}"
                 ("recorded-host-b".to_string(), start, end),
             ]
         );
-        make_digest_cohorts_due(&db);
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
@@ -640,28 +629,27 @@ webhook_url = "{}"
 
     env.run_ok(&["run", "--name", "on-time", "--", "true"]);
     {
-        let db = env.db();
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        make_digest_cohorts_due(&sql);
     }
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1);
 
     let digest = {
-        let db = env.db();
-        db.conn
-            .query_row(
-                r#"SELECT digest_period, digest_start_ms, digest_end_ms
+        let sql = env.sql();
+        sql.query_row(
+            r#"SELECT digest_period, digest_start_ms, digest_end_ms
 FROM digest_cohorts WHERE state='delivered'"#,
-                [],
-                |row| {
-                    Ok(uatu::db::DeliveryDigest {
-                        period: row.get(0)?,
-                        start_ms: row.get(1)?,
-                        end_ms: row.get(2)?,
-                    })
-                },
-            )
-            .unwrap()
+            [],
+            |row| {
+                Ok(uatu::db::DeliveryDigest {
+                    period: row.get(0)?,
+                    start_ms: row.get(1)?,
+                    end_ms: row.get(2)?,
+                })
+            },
+        )
+        .unwrap()
     };
 
     // Create another terminal run without automatically assigning its natural
@@ -669,27 +657,25 @@ FROM digest_cohorts WHERE state='delivered'"#,
     env.write_config(&format!("{config}\n[jobs.late]\ndigest = \"off\"\n"));
     env.run_ok(&["run", "--name", "late", "--", "true"]);
     {
-        let db = env.db();
-        let run_id: String = db
-            .conn
+        let sql = env.sql();
+        let run_id: String = sql
             .query_row(
                 "SELECT run_id FROM runs WHERE job_id='late' ORDER BY start_ms DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        db.insert_digest_delivery(
-            &run_id,
-            "late",
-            "digest",
-            "discord.d",
-            "queued",
-            uatu::util::now_ms(),
-            Some(digest.end_ms),
-            None,
-            &digest,
-        )
-        .unwrap();
+        env.db()
+            .insert_digest_deliveries(
+                &run_id,
+                "late",
+                "digest",
+                &["discord.d".to_string()],
+                uatu::util::now_ms(),
+                &digest,
+                None,
+            )
+            .unwrap();
     }
     env.run_ok(&["flush"]);
     assert_eq!(
@@ -697,9 +683,8 @@ FROM digest_cohorts WHERE state='delivered'"#,
         1,
         "membership added to a delivered identity must not create a second message"
     );
-    let db = env.db();
-    let state: String = db
-        .conn
+    let sql = env.sql();
+    let state: String = sql
         .query_row(
             "SELECT state FROM deliveries WHERE event='digest' AND job_id='late'",
             [],
@@ -730,8 +715,8 @@ digest = "daily"
     env.run_ok(&["run", "--name", "hourly-job", "--", "true"]);
     env.run_ok(&["run", "--name", "daily-job", "--", "true"]);
     {
-        let db = env.db();
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
@@ -789,9 +774,8 @@ digest = "off"
     assert_eq!(rejects.hit_count(), 0);
 
     {
-        let db = env.db();
-        let rows: Vec<(String, String)> = db
-            .conn
+        let sql = env.sql();
+        let rows: Vec<(String, String)> = sql
             .prepare("SELECT job_id, reporter FROM deliveries WHERE event='digest'")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -804,7 +788,7 @@ digest = "off"
             "per-job off excludes membership and only a reporter-level filter controls delivery"
         );
 
-        make_digest_cohorts_due(&db);
+        make_digest_cohorts_due(&sql);
     }
 
     env.run_ok(&["flush"]);
@@ -841,16 +825,15 @@ digest = "off"
 
     env.run_ok(&["run", "--name", "large-cohort-member", "--", "true"]);
     {
-        let db = env.db();
-        make_digest_cohorts_due(&db);
+        let sql = env.sql();
+        make_digest_cohorts_due(&sql);
         // Exercise the durable size gate without spawning thousands of child
         // processes; explicit flush intentionally ignores this guard.
-        db.conn
-            .execute(
-                "UPDATE digest_cohorts SET member_count=2049 WHERE state='queued'",
-                [],
-            )
-            .unwrap();
+        sql.execute(
+            "UPDATE digest_cohorts SET member_count=2049 WHERE state='queued'",
+            [],
+        )
+        .unwrap();
     }
 
     env.run_ok(&["run", "--name", "trigger", "--", "true"]);
@@ -956,11 +939,7 @@ events = ["failure"]
 #[test]
 fn per_reporter_retry_only_failed_reporter_queued() {
     let good = FakeDiscord::start(vec![]);
-    // A closed port: connection refused instantly.
-    let dead_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let dead = refused_webhook_url("x");
     let env = TestEnv::new();
     env.write_config(&format!(
         r#"
@@ -970,15 +949,14 @@ reporters = ["discord.good", "discord.dead"]
 [reporters.discord.good]
 webhook_url = "{}"
 [reporters.discord.dead]
-webhook_url = "http://127.0.0.1:{dead_port}/api/webhooks/1/x"
+webhook_url = "{dead}"
 "#,
         good.url()
     ));
     env.run_ok(&["run", "--name", "split", "--", "true"]);
     assert_eq!(good.hit_count(), 1);
-    let db = env.db();
-    let (delivered, queued): (String, String) = db
-        .conn
+    let sql = env.sql();
+    let (delivered, queued): (String, String) = sql
         .query_row(
             "SELECT
                (SELECT reporter FROM deliveries WHERE state='delivered'),
@@ -989,9 +967,7 @@ webhook_url = "http://127.0.0.1:{dead_port}/api/webhooks/1/x"
         .unwrap();
     assert_eq!(delivered, "discord.good");
     assert_eq!(queued, "discord.dead");
-    // Backoff schedule: first retry ~1m out (±20%).
-    let next: i64 = db
-        .conn
+    let next: i64 = sql
         .query_row(
             "SELECT next_attempt_ms FROM deliveries WHERE state='queued'",
             [],
@@ -1023,9 +999,8 @@ fn slow_endpoint_respects_budgets_and_queues() {
         elapsed < Duration::from_secs(5),
         "wrapper exit time bounded by the send budget: {elapsed:?}"
     );
-    let db = env.db();
-    let state: String = db
-        .conn
+    let sql = env.sql();
+    let state: String = sql
         .query_row("SELECT state FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(state, "queued", "unfinished delivery enqueued");
@@ -1037,9 +1012,8 @@ fn http_429_retry_after_overrides_backoff() {
     let env = TestEnv::new();
     env.write_config(&discord_config(&server.url(), r#"["success"]"#));
     env.run_ok(&["run", "--name", "limited", "--", "true"]);
-    let db = env.db();
-    let (state, next, err): (String, i64, String) = db
-        .conn
+    let sql = env.sql();
+    let (state, next, err): (String, i64, String) = sql
         .query_row(
             "SELECT state, next_attempt_ms, last_error FROM deliveries",
             [],
@@ -1065,9 +1039,8 @@ fn http_429_pathological_retry_after_neither_panics_nor_wraps() {
         // never a panic's 101.
         let (code, _out, err) = env.run_code(&["run", "--name", "hostile", "--", "true"]);
         assert_eq!(code, 0, "Retry-After {raw:?} altered the exit code: {err}");
-        let db = env.db();
-        let (state, next): (String, i64) = db
-            .conn
+        let sql = env.sql();
+        let (state, next): (String, i64) = sql
             .query_row("SELECT state, next_attempt_ms FROM deliveries", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
@@ -1092,20 +1065,18 @@ fn delayed_retry_is_marked_with_both_timestamps() {
     env.write_config(&discord_config(&server.url(), r#"["success"]"#));
     env.run_ok(&["run", "--name", "delayed", "--", "true"]);
     assert_eq!(server.hit_count(), 1, "first attempt hit the 500");
-    let db = env.db();
-    let state: String = db
-        .conn
+    let sql = env.sql();
+    let state: String = sql
         .query_row("SELECT state FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(state, "queued");
     // Make the retry due now (avoids waiting out the 1m backoff).
-    db.conn
-        .execute(
-            "UPDATE deliveries SET next_attempt_ms = next_attempt_ms - 120000",
-            [],
-        )
-        .unwrap();
-    drop(db);
+    sql.execute(
+        "UPDATE deliveries SET next_attempt_ms = next_attempt_ms - 120000",
+        [],
+    )
+    .unwrap();
+    drop(sql);
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 2);
     let desc = server.embed(1)["description"].as_str().unwrap().to_string();
@@ -1122,12 +1093,11 @@ fn flush_waits_for_lock_then_does_the_work() {
     let env = TestEnv::new();
     env.write_config(&discord_config(&server.url(), r#"["stale", "failure"]"#));
     env.run_ok(&["run", "--", "true"]);
-    // Queue something deliverable.
     {
-        let db = env.db();
+        let sql = env.sql();
         let now = uatu::util::now_ms();
         common::insert_run_row(
-            &db,
+            &env,
             "QUEUED0000RUN0000000000001",
             "locked-job",
             "failure",
@@ -1136,7 +1106,7 @@ fn flush_waits_for_lock_then_does_the_work() {
             1,
             "dead-boot",
         );
-        db.conn
+        sql
             .execute(
                 &format!(
                     "INSERT INTO deliveries (run_id, job_id, event, reporter, state, attempt_count, created_ms, next_attempt_ms)
@@ -1146,7 +1116,6 @@ fn flush_waits_for_lock_then_does_the_work() {
             )
             .unwrap();
     }
-    // Hold the flush lock; release it after ~1s from another thread.
     let lock_path = env.state_dir().join("flush.lock");
     let guard = uatu::lock::try_acquire(&lock_path)
         .unwrap()
@@ -1182,10 +1151,10 @@ fn opportunistic_flush_skips_when_locked_no_double_send() {
     env.run_ok(&["run", "--", "true"]); // bootstrap schema (also delivers #1)
     assert_eq!(server.hit_count(), 1);
     {
-        let db = env.db();
+        let sql = env.sql();
         let now = uatu::util::now_ms();
         common::insert_run_row(
-            &db,
+            &env,
             "QUEUED0000RUN0000000000002",
             "other-job",
             "failure",
@@ -1194,7 +1163,7 @@ fn opportunistic_flush_skips_when_locked_no_double_send() {
             1,
             "dead-boot",
         );
-        db.conn
+        sql
             .execute(
                 &format!(
                     "INSERT INTO deliveries (run_id, job_id, event, reporter, state, attempt_count, created_ms, next_attempt_ms)
@@ -1204,16 +1173,14 @@ fn opportunistic_flush_skips_when_locked_no_double_send() {
             )
             .unwrap();
     }
-    // Hold the lock during the whole run: own event delivers, queued row stays.
     let lock_path = env.state_dir().join("flush.lock");
     let _guard = uatu::lock::try_acquire(&lock_path)
         .unwrap()
         .expect("hold lock");
     env.run_ok(&["run", "--name", "own-event", "--", "true"]);
     assert_eq!(server.hit_count(), 2, "own delivery does not need the lock");
-    let db = env.db();
-    let state: String = db
-        .conn
+    let sql = env.sql();
+    let state: String = sql
         .query_row(
             "SELECT state FROM deliveries WHERE run_id='QUEUED0000RUN0000000000002'",
             [],
@@ -1230,10 +1197,10 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
     env.write_config(&discord_config(&server.url(), r#"["failure"]"#));
     env.run_ok(&["run", "--", "true"]);
     {
-        let db = env.db();
+        let sql = env.sql();
         let now = uatu::util::now_ms();
         common::insert_run_row(
-            &db,
+            &env,
             "ORPHAN0000RUN0000000000001",
             "orphan-job",
             "failure",
@@ -1243,7 +1210,7 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
             "dead-boot",
         );
         // A `sending` row owned by a dead wrapper (bogus pid/ticks/boot).
-        db.conn
+        sql
             .execute(
                 &format!(
                     "INSERT INTO deliveries (run_id, job_id, event, reporter, state, attempt_count, created_ms, owner_pid, owner_start_ticks, owner_boot_id)
@@ -1255,9 +1222,8 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
     }
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1, "orphan requeued and delivered");
-    let db = env.db();
-    let state: String = db
-        .conn
+    let sql = env.sql();
+    let state: String = sql
         .query_row(
             "SELECT state FROM deliveries WHERE run_id='ORPHAN0000RUN0000000000001'",
             [],
@@ -1269,14 +1235,9 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
 
 #[test]
 fn reporter_failure_never_changes_child_exit_code() {
-    // No server at all: reporter target refused.
-    let dead_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
     let env = TestEnv::new();
     env.write_config(&discord_config(
-        &format!("http://127.0.0.1:{dead_port}/api/webhooks/1/x"),
+        &refused_webhook_url("x"),
         r#"["success", "failure"]"#,
     ));
     let (code, _, _) = env.run_code(&["run", "--", "sh", "-c", "exit 42"]);
@@ -1307,7 +1268,6 @@ recipients = ["ops@test.local"]
         server.url(),
         smtp.addr.port()
     ));
-    // All reporters, marked as tests, includes host + config path.
     let (code, out, _) = env.run_code(&["notify", "test"]);
     assert_eq!(code, 0, "{out}");
     assert!(
@@ -1326,11 +1286,9 @@ recipients = ["ops@test.local"]
         smtp.last_message()
             .contains("Subject: [uatu] TEST: smtp.ops on")
     );
-    // Not queued for retry: no delivery rows at all.
     env.run_ok(&["run", "--", "true"]); // ensure db exists
-    let db = env.db();
-    let n: i64 = db
-        .conn
+    let sql = env.sql();
+    let n: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='test'",
             [],
@@ -1339,7 +1297,6 @@ recipients = ["ops@test.local"]
         .unwrap();
     assert_eq!(n, 0);
 
-    // A failing reporter → nonzero, per-reporter error shown.
     let (code, out, _) = env.run_code(&["notify", "test", "--reporter", "discord.nope"]);
     assert_eq!(code, 1);
     assert!(out.is_empty(), "error goes to stderr: {out}");
@@ -1347,10 +1304,7 @@ recipients = ["ops@test.local"]
 
 #[test]
 fn notify_test_failing_reporter_exits_nonzero() {
-    let dead_port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let dead = refused_webhook_url("x");
     let good = FakeDiscord::start(vec![]);
     let env = TestEnv::new();
     env.write_config(&format!(
@@ -1358,7 +1312,7 @@ fn notify_test_failing_reporter_exits_nonzero() {
 [reporters.discord.good]
 webhook_url = "{}"
 [reporters.discord.bad]
-webhook_url = "http://127.0.0.1:{dead_port}/api/webhooks/1/x"
+webhook_url = "{dead}"
 "#,
         good.url()
     ));
@@ -1409,15 +1363,12 @@ fn prune_dry_run_and_real() {
         .to_string();
     {
         // Age the run artificially (40 days).
-        let db = env.db();
-        db.conn
-            .execute(
-                &format!(
-                    "UPDATE runs SET start_ms = start_ms - 3456000000 WHERE run_id = '{run_id}'"
-                ),
-                [],
-            )
-            .unwrap();
+        let sql = env.sql();
+        sql.execute(
+            &format!("UPDATE runs SET start_ms = start_ms - 3456000000 WHERE run_id = '{run_id}'"),
+            [],
+        )
+        .unwrap();
     }
     let (code, out, _) = env.run_code(&["prune", "--dry-run"]);
     assert_eq!(code, 0);
@@ -1443,21 +1394,15 @@ fn prune_dry_run_and_real() {
 
 #[test]
 fn delivery_errors_never_store_the_webhook_secret() {
-    // A webhook URL whose port refuses connections: bind, take the port,
-    // drop the listener. reqwest connect errors embed the URL unless
-    // stripped/redacted — the token must never reach the database.
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let url = format!("http://127.0.0.1:{port}/api/webhooks/1/sekrit-token");
+    // reqwest connect errors embed the URL unless stripped/redacted — the
+    // token must never reach the database.
+    let url = refused_webhook_url("sekrit-token");
     let env = TestEnv::new();
     env.write_config(&discord_config(&url, r#"["success"]"#));
     let (code, _out, _err) = env.run_code(&["run", "--name", "leaky", "--", "true"]);
     assert_eq!(code, 0);
-    let db = env.db();
-    let err: String = db
-        .conn
+    let sql = env.sql();
+    let err: String = sql
         .query_row("SELECT last_error FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert!(

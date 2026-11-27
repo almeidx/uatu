@@ -17,7 +17,7 @@ pub struct OpLog {
 }
 
 struct Inner {
-    path: Option<PathBuf>,
+    path: PathBuf,
     max_bytes: u64,
     redactor: Arc<Redactor>,
 }
@@ -26,35 +26,16 @@ impl OpLog {
     pub fn new(path: PathBuf, max_bytes: u64, redactor: Arc<Redactor>) -> OpLog {
         OpLog {
             inner: Arc::new(Mutex::new(Inner {
-                path: Some(path),
+                path,
                 max_bytes,
                 redactor,
             })),
         }
     }
 
-    /// A log that silently drops everything (state unavailable).
-    pub fn disabled() -> OpLog {
-        OpLog {
-            inner: Arc::new(Mutex::new(Inner {
-                path: None,
-                max_bytes: 0,
-                redactor: Arc::new(Redactor::empty()),
-            })),
-        }
-    }
-
-    pub fn log(
-        &self,
-        level: &str,
-        event: &str,
-        message: &str,
-        fields: &[(&str, serde_json::Value)],
-    ) {
+    fn log(&self, level: &str, event: &str, message: &str, fields: &[(&str, serde_json::Value)]) {
         let Ok(inner) = self.inner.lock() else { return };
-        let Some(path) = inner.path.clone() else {
-            return;
-        };
+        let path = &inner.path;
         let mut obj = serde_json::Map::new();
         obj.insert("ts".into(), serde_json::Value::String(rfc3339(now_ms())));
         obj.insert("level".into(), serde_json::Value::String(level.to_string()));
@@ -74,18 +55,17 @@ impl OpLog {
         }
         let mut line = serde_json::Value::Object(obj).to_string();
         line.push('\n');
-        // Best-effort: any failure below is ignored by design.
         let _ = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(&path)?;
+                .open(path)?;
             f.write_all(line.as_bytes())?;
             let len = f.metadata()?.len();
             drop(f);
             if len > inner.max_bytes {
-                head_trim(&path, inner.max_bytes / 2)?;
+                head_trim(path, inner.max_bytes / 2)?;
             }
             Ok(())
         })();
@@ -157,7 +137,6 @@ mod tests {
             assert!(v["message"].as_str().unwrap().contains("[REDACTED]"));
             assert!(v["ts"].is_string() && v["level"].is_string() && v["event"].is_string());
         }
-        // newest records survive head-trim
         assert!(text.lines().last().unwrap().contains("R49"));
     }
 }

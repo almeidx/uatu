@@ -4,7 +4,6 @@
 mod common;
 
 use common::TestEnv;
-use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
@@ -37,10 +36,8 @@ fn stdout_and_stderr_stream_byte_for_byte_and_are_captured() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    // Byte-for-byte passthrough, no trailing-newline normalization.
     assert_eq!(out.stdout, b"out-a\nout-b");
     assert_eq!(out.stderr, b"err-x\nerr-y");
-    // Captured to files too.
     let run = env.latest_run();
     let stdout_path = run["stdout"]["path"].as_str().expect("stdout path");
     let stderr_path = run["stderr"]["path"].as_str().expect("stderr path");
@@ -98,16 +95,12 @@ fn shell_mode_requires_exactly_one_arg() {
 #[test]
 fn usage_errors_exit_2() {
     let env = TestEnv::new();
-    // invalid --name slug
     let (code, _, err) = env.run_code(&["run", "--name", "bad name!", "--", "true"]);
     assert_eq!(code, 2, "{err}");
-    // invalid --env (bad variable name)
     let (code, _, _) = env.run_code(&["run", "--env", "1BAD=x", "--", "true"]);
     assert_eq!(code, 2);
-    // invalid duration
     let (code, _, _) = env.run_code(&["run", "--timeout", "5parsecs", "--", "true"]);
     assert_eq!(code, 2);
-    // missing command
     let (code, _, _) = env.run_code(&["run"]);
     assert_eq!(code, 2);
     // run-id prefix too short
@@ -118,19 +111,15 @@ fn usage_errors_exit_2() {
 #[test]
 fn exec_failures_map_to_127_126_125() {
     let env = TestEnv::new();
-    // 127: not found
     let (code, _, _) = env.run_code(&["run", "--", "/definitely/not/a/binary"]);
     assert_eq!(code, 127);
-    // 126: found but not executable
     let not_exec = env.dir.path().join("not-exec.sh");
     std::fs::write(&not_exec, "#!/bin/sh\ntrue\n").unwrap();
     std::fs::set_permissions(&not_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (code, _, _) = env.run_code(&["run", "--", not_exec.to_str().unwrap()]);
     assert_eq!(code, 126);
-    // 125: internal pre-start failure (cwd missing)
     let (code, _, err) = env.run_code(&["run", "--cwd", "/no/such/dir", "--", "true"]);
     assert_eq!(code, 125, "{err}");
-    // All recorded as start_failed with the exit code preserved.
     let runs = env.history_json();
     let statuses: Vec<&str> = runs
         .as_array()
@@ -173,15 +162,12 @@ fn cwd_and_env_apply_to_child() {
 #[test]
 fn configless_local_only_works() {
     let env = TestEnv::new();
-    // No config file at all: run + history still work.
     env.run_ok(&["run", "--", "true"]);
     let runs = env.history_json();
     assert_eq!(runs.as_array().unwrap().len(), 1);
     assert_eq!(runs[0]["status"], "success");
-    // And no deliveries were created (no reporters configured).
-    let db = env.db();
-    let n: i64 = db
-        .conn
+    let sql = env.sql();
+    let n: i64 = sql
         .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0);
@@ -249,7 +235,6 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
     ]);
     let full_id = env.latest_run()["run_id"].as_str().unwrap().to_string();
 
-    // Unique full id and unique long prefix work; --stdout prints capture.
     let out = env.run_ok(&["show", &full_id, "--stdout"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("showme"), "{text}");
@@ -257,7 +242,6 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
     let prefix = &full_id[..20];
     env.run_ok(&["show", prefix]);
 
-    // JSON variant exposes the content fields only when asked.
     let v = env.show_json(&full_id);
     assert!(v.get("stdout_content").is_none());
     let out = env.run_ok(&["show", &full_id, "--json", "--stdout"]);
@@ -266,9 +250,8 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
 
     // Ambiguous prefix: ULIDs created in the same ms share 4+ chars — force
     // ambiguity via fake rows.
-    let db = env.db();
     common::insert_run_row(
-        &db,
+        &env,
         "AMBIG00A11111111111111111A",
         "x",
         "success",
@@ -278,7 +261,7 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
         "b",
     );
     common::insert_run_row(
-        &db,
+        &env,
         "AMBIG00B11111111111111111B",
         "x",
         "success",
@@ -292,7 +275,6 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
     assert!(err.contains("ambiguous"), "{err}");
     assert!(err.contains("AMBIG00A") && err.contains("AMBIG00B"));
 
-    // Unknown prefix.
     let (code, _, err) = env.run_code(&["show", "ZZZZZZ"]);
     assert_eq!(code, 1);
     assert!(err.contains("no run matches"), "{err}");
@@ -360,7 +342,6 @@ fn cron_example_emits_absolute_path_and_flush_line() {
         "flush line:\n{text}"
     );
     assert!(text.contains("--name backup"));
-    // Shell variant.
     let out = env.run_ok(&["cron", "example", "--shell"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("--shell -- '"), "{text}");
@@ -374,13 +355,11 @@ fn init_writes_refuses_and_forces() {
     let (code, _, _) = env.run_code(&["init", "--path", t]);
     assert_eq!(code, 0);
     assert!(target.exists());
-    // Refuses to overwrite without --force.
     let (code, _, err) = env.run_code(&["init", "--path", t]);
     assert_eq!(code, 1);
     assert!(err.contains("--force"), "{err}");
     let (code, _, _) = env.run_code(&["init", "--path", t, "--force"]);
     assert_eq!(code, 0);
-    // --stdout prints without writing.
     let (code, out, _) = env.run_code(&["init", "--stdout"]);
     assert_eq!(code, 0);
     assert!(
@@ -388,14 +367,12 @@ fn init_writes_refuses_and_forces() {
         "ends with validate hint"
     );
     assert!(out.contains("uatu notify test"));
-    // The generated file validates cleanly.
     let (code, out, _) = env.run_code(&["config", "validate", "--config", t]);
     assert_eq!(code, 0, "{out}");
 }
 
 #[test]
 fn init_writes_config_with_restrictive_modes() {
-    use std::os::unix::fs::PermissionsExt;
     let env = TestEnv::new();
     let dir = env.state_dir().join("cfg-home"); // any not-yet-existing dir
     let target = dir.join("uatu").join("uatu.toml");
@@ -408,7 +385,6 @@ fn init_writes_config_with_restrictive_modes() {
         "created config dir must be 0700"
     );
 
-    // --force over a loosened file repairs the mode.
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
     env.run_ok(&["init", "--path", target.to_str().unwrap(), "--force"]);
     assert_eq!(mode(&target), 0o600, "--force must restore 0600");
@@ -418,7 +394,6 @@ fn init_writes_config_with_restrictive_modes() {
 fn validate_strictness() {
     let env = TestEnv::new();
 
-    // Unknown key → hard error naming key and table.
     env.write_config("[global]\nkil_grace = \"30s\"\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 1);
@@ -427,25 +402,21 @@ fn validate_strictness() {
         "{out}"
     );
 
-    // Bad duration → error.
     env.write_config("[retention]\nmax_age = \"3 fortnights\"\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 1);
     assert!(out.contains("retention"), "{out}");
 
-    // Invalid redaction regex → error (unsafe config).
     env.write_config("[redaction]\nregex = [\"[unclosed\"]\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 1);
     assert!(out.contains("redaction"), "{out}");
 
-    // Undefined reporter reference → error.
     env.write_config("[notify]\nreporters = [\"discord.nope\"]\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 1);
     assert!(out.contains("discord.nope"), "{out}");
 
-    // Bad event name → error.
     env.write_config("[notify]\nevents = [\"sucess\"]\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 1);
@@ -462,7 +433,6 @@ fn validate_strictness() {
     );
     assert!(out.contains("note") && out.contains("cwd"), "{out}");
 
-    // Valid config passes.
     env.write_config(
         r#"
 [notify]
@@ -494,6 +464,4 @@ fn passthrough_handles_binary_bytes() {
         .output()
         .unwrap();
     assert_eq!(out.stdout, b"\x00\x01\xff\xfeok");
-    let mut sink = std::io::sink();
-    sink.write_all(&out.stdout).unwrap();
 }

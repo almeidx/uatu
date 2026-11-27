@@ -7,7 +7,7 @@
 
 use std::fs;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Liveness {
     pub pid: i32,
     pub start_ticks: u64,
@@ -23,8 +23,21 @@ pub fn current() -> Liveness {
     }
 }
 
+impl Liveness {
+    pub fn is_alive(&self) -> bool {
+        if cfg!(target_os = "linux") {
+            !self.boot_id.is_empty()
+                && self.boot_id == boot_id()
+                && proc_start_ticks(self.pid) == Some(self.start_ticks)
+        } else {
+            // macOS best-effort dev fallback only; not a supported platform.
+            unsafe { libc::kill(self.pid, 0) == 0 }
+        }
+    }
+}
+
 /// Kernel boot id from /proc/sys/kernel/random/boot_id; empty when unreadable.
-pub fn boot_id() -> String {
+fn boot_id() -> String {
     fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
@@ -32,26 +45,11 @@ pub fn boot_id() -> String {
 
 /// Field 22 of /proc/<pid>/stat (starttime, clock ticks since boot). The comm
 /// field (2) may contain spaces and parens, so parse after the last ')'.
-pub fn proc_start_ticks(pid: i32) -> Option<u64> {
+fn proc_start_ticks(pid: i32) -> Option<u64> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after = &stat[stat.rfind(')')? + 1..];
     // `after` starts at field 3 (state); starttime is field 22 → index 19 here.
     after.split_whitespace().nth(19)?.parse().ok()
-}
-
-pub fn is_alive(pid: i32, start_ticks: u64, boot_id_stored: &str) -> bool {
-    if cfg!(target_os = "linux") {
-        if boot_id_stored.is_empty() || boot_id_stored != boot_id() {
-            return false;
-        }
-        match proc_start_ticks(pid) {
-            Some(ticks) => ticks == start_ticks,
-            None => false,
-        }
-    } else {
-        // macOS best-effort dev fallback only; not a supported platform.
-        unsafe { libc::kill(pid, 0) == 0 }
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -63,17 +61,27 @@ mod tests {
         let me = current();
         assert!(me.start_ticks > 0);
         assert!(!me.boot_id.is_empty());
-        assert!(is_alive(me.pid, me.start_ticks, &me.boot_id));
+        assert!(me.is_alive());
     }
 
     #[test]
     fn pid_reuse_and_reboot_detected_as_dead() {
         let me = current();
-        // Same pid, wrong start time (pid reuse simulation):
-        assert!(!is_alive(me.pid, me.start_ticks + 1, &me.boot_id));
-        // Wrong boot id (reboot simulation):
-        assert!(!is_alive(me.pid, me.start_ticks, "0000-dead-beef"));
-        // Nonexistent pid:
-        assert!(!is_alive(0x3ffffff, 1, &me.boot_id));
+        let reused_pid = Liveness {
+            start_ticks: me.start_ticks + 1,
+            ..me.clone()
+        };
+        assert!(!reused_pid.is_alive());
+        let rebooted = Liveness {
+            boot_id: "0000-dead-beef".into(),
+            ..me.clone()
+        };
+        assert!(!rebooted.is_alive());
+        let nonexistent = Liveness {
+            pid: 0x3ffffff,
+            start_ticks: 1,
+            ..me
+        };
+        assert!(!nonexistent.is_alive());
     }
 }

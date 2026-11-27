@@ -1,14 +1,22 @@
-//! Configuration (SPEC §4): TOML parsing, path resolution, unknown-key
-//! handling (lenient at runtime, strict in `config validate`), and effective
-//! per-run setting resolution (CLI > job > global > built-in default).
+//! Configuration (SPEC §4): TOML parsing and rendering, path resolution,
+//! unknown-key handling (lenient at runtime, strict in `config validate`), and
+//! effective per-run setting resolution (CLI > job > global > built-in default).
+//!
+//! The section structs are the schema: their serde field lists are the known
+//! keys of each table, and [`Config::to_toml`] renders through the same structs
+//! that [`parse_document`] reads.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
-use crate::util::{expand_tilde, parse_bytes, parse_duration};
+use crate::redact::Redactor;
+use crate::util::{parse_bytes, parse_duration, string_enum};
 
 // Built-in defaults (SPEC §4, §6, §7, §8).
 pub const DEFAULT_CAPTURE_HEAD: u64 = 64 * 1024;
@@ -20,11 +28,56 @@ pub const DEFAULT_RETENTION_BYTES: u64 = 1_000_000_000;
 pub const DEFAULT_LOG_MAX: u64 = 50_000_000;
 pub const DEFAULT_DISCORD_MAX_CHARS: usize = 3_500;
 pub const DEFAULT_SMTP_MAX_CHARS: usize = 20_000;
-pub const DEFAULT_EVENTS: [&str; 2] = ["success", "failure"];
+pub const DEFAULT_CAPTURE_STDOUT: bool = true;
+pub const DEFAULT_CAPTURE_STDERR: bool = true;
+pub const DEFAULT_CAPTURE_MODE: CaptureMode = CaptureMode::Capped;
+pub const DEFAULT_FAILURE_OUTPUT: bool = true;
+pub const DEFAULT_SMTP_TLS: SmtpTls = SmtpTls::Starttls;
+
+/// Discord rejects embed descriptions longer than this.
+const DISCORD_DESCRIPTION_LIMIT: usize = 4096;
+
+/// Character cap for a Discord embed description, given the reporter's
+/// `max_message_chars`.
+pub fn discord_message_cap(max_message_chars: Option<usize>) -> usize {
+    max_message_chars
+        .unwrap_or(DEFAULT_DISCORD_MAX_CHARS)
+        .min(DISCORD_DESCRIPTION_LIMIT)
+}
+
+/// Character cap for an email body, given the reporter's `max_message_chars`.
+pub fn smtp_message_cap(max_message_chars: Option<usize>) -> usize {
+    max_message_chars.unwrap_or(DEFAULT_SMTP_MAX_CHARS)
+}
 
 /// Duration config value: string like "30s".
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dur(pub Duration);
+
+/// Single-unit form `parse_duration` reads back: the largest unit that divides
+/// the value evenly.
+impl fmt::Display for Dur {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = self.0.as_millis();
+        for (per, unit) in [
+            (86_400_000u128, "d"),
+            (3_600_000, "h"),
+            (60_000, "m"),
+            (1_000, "s"),
+        ] {
+            if ms != 0 && ms.is_multiple_of(per) {
+                return write!(f, "{}{unit}", ms / per);
+            }
+        }
+        write!(f, "{ms}ms")
+    }
+}
+
+impl Serialize for Dur {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
 
 impl<'de> Deserialize<'de> for Dur {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -36,8 +89,35 @@ impl<'de> Deserialize<'de> for Dur {
 }
 
 /// Byte-size config value: string like "64KiB" / "50MB".
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ByteSize(pub u64);
+
+/// Single-unit form `parse_bytes` reads back: a round binary unit, else a
+/// round decimal unit, else bare bytes.
+impl fmt::Display for ByteSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = self.0;
+        for (per, unit) in [
+            (1u64 << 30, "GiB"),
+            (1 << 20, "MiB"),
+            (1 << 10, "KiB"),
+            (1_000_000_000, "GB"),
+            (1_000_000, "MB"),
+            (1_000, "KB"),
+        ] {
+            if n >= per && n.is_multiple_of(per) {
+                return write!(f, "{}{unit}", n / per);
+            }
+        }
+        write!(f, "{n}")
+    }
+}
+
+impl Serialize for ByteSize {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
 
 impl<'de> Deserialize<'de> for ByteSize {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -48,55 +128,44 @@ impl<'de> Deserialize<'de> for ByteSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CaptureMode {
-    Capped,
-    Full,
-    Off,
+string_enum! {
+    pub enum CaptureMode ("capture mode") {
+        Capped => "capped",
+        Full => "full",
+        Off => "off",
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DigestPeriod {
-    Off,
-    Hourly,
-    Daily,
-    Weekly,
-    Monthly,
+string_enum! {
+    pub enum SmtpTls ("smtp tls mode") {
+        Starttls => "starttls",
+        Smtps => "smtps",
+        None => "none",
+    }
 }
 
-pub const ALL_DIGEST_PERIODS: [DigestPeriod; 5] = [
-    DigestPeriod::Off,
-    DigestPeriod::Hourly,
-    DigestPeriod::Daily,
-    DigestPeriod::Weekly,
-    DigestPeriod::Monthly,
-];
+impl SmtpTls {
+    /// The port used when a reporter sets none: the registered one for the mode.
+    pub fn default_port(self) -> u16 {
+        match self {
+            SmtpTls::Starttls => 587,
+            SmtpTls::Smtps => 465,
+            SmtpTls::None => 25,
+        }
+    }
+}
+
+string_enum! {
+    pub enum DigestPeriod ("digest period") {
+        Off => "off" | "none" | "disabled",
+        Hourly => "hourly",
+        Daily => "daily",
+        Weekly => "weekly",
+        Monthly => "monthly",
+    }
+}
 
 impl DigestPeriod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DigestPeriod::Off => "off",
-            DigestPeriod::Hourly => "hourly",
-            DigestPeriod::Daily => "daily",
-            DigestPeriod::Weekly => "weekly",
-            DigestPeriod::Monthly => "monthly",
-        }
-    }
-
-    /// Parse a digest period; accepts `none`/`disabled` as aliases for `off`.
-    /// `None` for anything else. The canonical names are in [`ALL_DIGEST_PERIODS`].
-    pub fn parse(s: &str) -> Option<DigestPeriod> {
-        match s {
-            "off" | "none" | "disabled" => Some(DigestPeriod::Off),
-            "hourly" => Some(DigestPeriod::Hourly),
-            "daily" => Some(DigestPeriod::Daily),
-            "weekly" => Some(DigestPeriod::Weekly),
-            "monthly" => Some(DigestPeriod::Monthly),
-            _ => None,
-        }
-    }
-
     pub fn window_for(self, ms: i64) -> Option<(i64, i64)> {
         const HOUR_MS: i64 = 3_600_000;
         const DAY_MS: i64 = 86_400_000;
@@ -129,20 +198,6 @@ impl DigestPeriod {
                 ))
             }
         }
-    }
-}
-
-impl<'de> Deserialize<'de> for DigestPeriod {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let s = String::deserialize(d)?;
-        DigestPeriod::parse(&s).ok_or_else(|| {
-            let valid = ALL_DIGEST_PERIODS
-                .iter()
-                .map(|p| p.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            serde::de::Error::custom(format!("invalid digest period (valid: {valid})"))
-        })
     }
 }
 
@@ -179,15 +234,10 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SmtpTls {
-    Starttls,
-    Smtps,
-    None,
-}
+// Unset `Option` fields are omitted on output by the TOML serializer itself;
+// collections that default to empty are skipped explicitly.
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GlobalCfg {
     pub data_dir: Option<String>,
     pub host_name: Option<String>,
@@ -200,28 +250,28 @@ pub struct GlobalCfg {
     pub kill_grace: Option<Dur>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetentionCfg {
     pub max_age: Option<Dur>,
     pub max_bytes: Option<ByteSize>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogCfg {
     pub path: Option<String>,
     pub max_bytes: Option<ByteSize>,
     pub trim: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RedactionCfg {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub literals: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regex: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NotifyCfg {
     pub events: Option<Vec<String>>,
     pub reporters: Option<Vec<String>>,
@@ -229,14 +279,14 @@ pub struct NotifyCfg {
     pub digest: Option<DigestPeriod>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiscordCfg {
     pub webhook_url: String,
     pub max_message_chars: Option<usize>,
     pub events: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SmtpCfg {
     pub host: String,
     pub port: Option<u16>,
@@ -244,16 +294,16 @@ pub struct SmtpCfg {
     pub username: Option<String>,
     pub password: Option<String>,
     pub from: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipients: Vec<String>,
     pub max_message_chars: Option<usize>,
     pub events: Option<Vec<String>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobCfg {
     pub cwd: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     pub timeout: Option<Dur>,
     pub expected_duration: Option<Dur>,
@@ -270,7 +320,7 @@ pub struct JobCfg {
     pub digest: Option<DigestPeriod>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     pub global: GlobalCfg,
     pub retention: RetentionCfg,
@@ -280,6 +330,121 @@ pub struct Config {
     pub discord: BTreeMap<String, DiscordCfg>,
     pub smtp: BTreeMap<String, SmtpCfg>,
     pub jobs: BTreeMap<String, JobCfg>,
+}
+
+string_enum! {
+    pub enum ReporterKind ("reporter kind") {
+        Discord => "discord",
+        Smtp => "smtp",
+    }
+}
+
+impl ReporterKind {
+    /// The `<kind>.<name>` name by which routing lists and stored deliveries
+    /// refer to the reporter `[reporters.<kind>.<name>]`.
+    pub fn full_name(self, name: &str) -> String {
+        format!("{self}.{name}")
+    }
+
+    /// Inverse of [`full_name`](Self::full_name). The name is everything
+    /// after the first dot, so it may itself contain dots.
+    fn split(full_name: &str) -> Option<(ReporterKind, &str)> {
+        let (kind, name) = full_name.split_once('.')?;
+        Some((ReporterKind::parse(kind)?, name))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ReporterRef<'a> {
+    Discord(&'a DiscordCfg),
+    Smtp(&'a SmtpCfg),
+}
+
+impl ReporterRef<'_> {
+    /// The reporter's own events filter; `None` accepts every event (SPEC §4).
+    pub fn events(&self) -> Option<&[String]> {
+        match self {
+            ReporterRef::Discord(d) => d.events.as_deref(),
+            ReporterRef::Smtp(s) => s.events.as_deref(),
+        }
+    }
+}
+
+/// The shape of the config document. This is the one description of the root
+/// tables: its field names are the known root keys, and
+/// [`Config::to_toml`] serializes through it. Sections equal to their default
+/// are left out, so no bare `[global]` header is ever written.
+#[derive(Serialize, Deserialize)]
+struct Doc<'a> {
+    #[serde(skip_serializing_if = "is_default")]
+    global: Cow<'a, GlobalCfg>,
+    #[serde(skip_serializing_if = "is_default")]
+    retention: Cow<'a, RetentionCfg>,
+    #[serde(skip_serializing_if = "is_default")]
+    log: Cow<'a, LogCfg>,
+    #[serde(skip_serializing_if = "is_default")]
+    redaction: Cow<'a, RedactionCfg>,
+    #[serde(skip_serializing_if = "is_default")]
+    notify: Cow<'a, NotifyCfg>,
+    #[serde(skip_serializing_if = "is_default")]
+    reporters: Reporters<'a>,
+    #[serde(skip_serializing_if = "is_default")]
+    jobs: Cow<'a, BTreeMap<String, JobCfg>>,
+}
+
+/// One table per [`ReporterKind`], keyed by that kind's name.
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+struct Reporters<'a> {
+    #[serde(skip_serializing_if = "is_default")]
+    discord: Cow<'a, BTreeMap<String, DiscordCfg>>,
+    #[serde(skip_serializing_if = "is_default")]
+    smtp: Cow<'a, BTreeMap<String, SmtpCfg>>,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// The field names serde's derive registered for struct `T` — the keys its
+/// table may contain. Empty for anything that is not a derived struct.
+fn fields_of<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    struct Capture<'a>(&'a mut &'static [&'static str]);
+
+    impl<'de> serde::Deserializer<'de> for Capture<'_> {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: serde::de::Visitor<'de>>(
+            self,
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("field capture only"))
+        }
+
+        fn deserialize_struct<V: serde::de::Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            *self.0 = fields;
+            self.deserialize_any(visitor)
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut fields: &'static [&'static str] = &[];
+    // Always an error by construction; only the captured field list matters.
+    let _ = T::deserialize(Capture(&mut fields));
+    fields
+}
+
+pub fn valid_webhook_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
 }
 
 impl Config {
@@ -303,10 +468,7 @@ impl Config {
     }
 
     pub fn host_name(&self) -> String {
-        self.global
-            .host_name
-            .clone()
-            .unwrap_or_else(crate::util::hostname)
+        self.global.host_name.clone().unwrap_or_else(hostname)
     }
 
     pub fn retention_max_age(&self) -> Duration {
@@ -322,6 +484,85 @@ impl Config {
             .map(|b| b.0)
             .unwrap_or(DEFAULT_RETENTION_BYTES)
     }
+
+    /// Operational log path: log.path or `<state-dir>/uatu.jsonl`.
+    pub fn log_path(&self, state_dir: &Path) -> PathBuf {
+        match &self.log.path {
+            Some(p) => expand_tilde(p),
+            None => state_dir.join("uatu.jsonl"),
+        }
+    }
+
+    pub fn log_max_bytes(&self) -> u64 {
+        self.log.max_bytes.map(|b| b.0).unwrap_or(DEFAULT_LOG_MAX)
+    }
+
+    /// Digest cadence for a job: job > notify > off.
+    pub fn digest_period(&self, job_id: &str) -> DigestPeriod {
+        self.jobs
+            .get(job_id)
+            .and_then(|j| j.digest)
+            .or(self.notify.digest)
+            .unwrap_or(DigestPeriod::Off)
+    }
+
+    /// Whether failure alerts for a job carry output tails: job > notify > true.
+    pub fn failure_output(&self, job_id: &str) -> bool {
+        self.jobs
+            .get(job_id)
+            .and_then(|j| j.failure_output)
+            .or(self.notify.failure_output)
+            .unwrap_or(DEFAULT_FAILURE_OUTPUT)
+    }
+
+    /// Every defined reporter by its full `<kind>.<name>` name.
+    pub fn reporter_names(&self) -> Vec<String> {
+        self.discord
+            .keys()
+            .map(|n| ReporterKind::Discord.full_name(n))
+            .chain(self.smtp.keys().map(|n| ReporterKind::Smtp.full_name(n)))
+            .collect()
+    }
+
+    /// The reporter a full `<kind>.<name>` name refers to, if it is defined.
+    pub fn reporter(&self, full_name: &str) -> Option<ReporterRef<'_>> {
+        let (kind, name) = ReporterKind::split(full_name)?;
+        match kind {
+            ReporterKind::Discord => self.discord.get(name).map(ReporterRef::Discord),
+            ReporterKind::Smtp => self.smtp.get(name).map(ReporterRef::Smtp),
+        }
+    }
+
+    /// The redactor for everything stored or sent: configured literals and
+    /// patterns plus the auto-derived secrets. `Err` when a pattern does not
+    /// compile.
+    pub fn redactor(&self) -> Result<Redactor, String> {
+        Redactor::new(
+            &self.redaction.literals,
+            &self.redaction.regex,
+            &self.auto_secrets(),
+        )
+    }
+
+    /// Render as a TOML document that [`parse_document`] reads back to an
+    /// equal `Config` with no warnings. Only set fields are emitted.
+    pub fn to_toml(&self) -> String {
+        let doc = Doc {
+            global: Cow::Borrowed(&self.global),
+            retention: Cow::Borrowed(&self.retention),
+            log: Cow::Borrowed(&self.log),
+            redaction: Cow::Borrowed(&self.redaction),
+            notify: Cow::Borrowed(&self.notify),
+            reporters: Reporters {
+                discord: Cow::Borrowed(&self.discord),
+                smtp: Cow::Borrowed(&self.smtp),
+            },
+            jobs: Cow::Borrowed(&self.jobs),
+        };
+        // Every value in the schema is a string, bool, small integer, array or
+        // string-keyed table, all of which TOML can represent.
+        toml::to_string(&doc).expect("a Config is always representable as TOML")
+    }
 }
 
 /// Outcome of the lenient runtime load (SPEC §10): never an error.
@@ -336,35 +577,46 @@ pub struct LoadOutcome {
     pub redaction_invalid: Option<String>,
 }
 
+impl LoadOutcome {
+    /// The redactor for this config. `Err` for either way redaction can be
+    /// unusable: the table did not parse, or a rule does not compile.
+    pub fn redactor(&self) -> Result<Redactor, String> {
+        match &self.redaction_invalid {
+            Some(e) => Err(e.clone()),
+            None => self.config.redactor(),
+        }
+    }
+}
+
+/// What [`resolve_config_path`] searches, as `config validate` reports it
+/// (`~/.config` stands in for an unset `$XDG_CONFIG_HOME`).
+pub const CONFIG_SEARCH_ORDER: &str =
+    "--config, $XDG_CONFIG_HOME/uatu/uatu.toml, ~/.config/uatu/uatu.toml, /etc/uatu/uatu.toml";
+
+const SYSTEM_CONFIG: &str = "/etc/uatu/uatu.toml";
+
+/// `$XDG_CONFIG_HOME/uatu/uatu.toml`, else the same under `~/.config`.
+fn user_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))?;
+    Some(base.join("uatu").join("uatu.toml"))
+}
+
 pub fn resolve_config_path(cli: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = cli {
         return Some(p.to_path_buf());
     }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
-    if let Some(base) = xdg {
-        let p = base.join("uatu").join("uatu.toml");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let etc = Path::new("/etc/uatu/uatu.toml");
-    if etc.is_file() {
-        return Some(etc.to_path_buf());
-    }
-    None
+    user_config_path()
+        .into_iter()
+        .chain([PathBuf::from(SYSTEM_CONFIG)])
+        .find(|p| p.is_file())
 }
 
-/// Default location `uatu init` writes to (first two steps of resolution).
+/// Where `uatu init` writes: the per-user config path.
 pub fn default_config_target() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("uatu").join("uatu.toml")
+    user_config_path().unwrap_or_else(|| PathBuf::from("./uatu/uatu.toml"))
 }
 
 /// Lenient runtime load: missing file → configless; invalid TOML → local-only;
@@ -396,245 +648,155 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
             return out;
         }
     };
-    out.warnings.extend(unknown_keys(&doc));
-    out.config = parse_tables(&doc, &mut out.warnings, &mut out.redaction_invalid);
+    let parsed = parse_document(&doc);
+    out.config = parsed.config;
+    out.warnings = parsed.warnings;
+    out.redaction_invalid = parsed.redaction_invalid;
     out
 }
 
-fn get_table<'v>(doc: &'v toml::Value, key: &str) -> Option<&'v toml::Value> {
-    doc.as_table().and_then(|t| t.get(key))
+/// A TOML document read leniently into a [`Config`].
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub config: Config,
+    /// Unknown keys (naming the key and its table) first, then tables and
+    /// entries that were ignored because they failed to parse.
+    pub warnings: Vec<String>,
+    /// The [redaction] table failed to parse → metadata-only mode (SPEC §9).
+    pub redaction_invalid: Option<String>,
 }
 
-fn parse_table<T: serde::de::DeserializeOwned + Default>(
-    doc: &toml::Value,
-    key: &str,
-    warnings: &mut Vec<String>,
-) -> T {
-    match get_table(doc, key) {
-        None => T::default(),
-        Some(v) => match v.clone().try_into() {
-            Ok(t) => t,
-            Err(e) => {
-                warnings.push(format!(
+/// Collects one document's findings while its tables are read.
+#[derive(Default)]
+struct Findings {
+    unknown: Vec<String>,
+    problems: Vec<String>,
+}
+
+impl Findings {
+    /// Deserialize one table as `T`, recording the keys `T` does not declare.
+    fn entry<T: DeserializeOwned>(
+        &mut self,
+        value: &toml::Value,
+        at: &str,
+    ) -> Result<T, toml::de::Error> {
+        if let Some(table) = value.as_table() {
+            let known = fields_of::<T>();
+            self.unknown.extend(
+                table
+                    .keys()
+                    .filter(|k| !known.contains(&k.as_str()))
+                    .map(|k| format!("unknown key `{k}` in [{at}]")),
+            );
+        }
+        value.clone().try_into()
+    }
+
+    /// A root table; absent or invalid → defaults (invalid also warns).
+    fn section<T: DeserializeOwned + Default>(&mut self, root: &toml::Table, key: &str) -> T {
+        match root.get(key).map(|v| self.entry(v, key)) {
+            None => T::default(),
+            Some(Ok(t)) => t,
+            Some(Err(e)) => {
+                self.problems.push(format!(
                     "config table [{key}] is invalid and was ignored: {e}"
                 ));
                 T::default()
             }
-        },
-    }
-}
-
-fn parse_named_entries<T: serde::de::DeserializeOwned>(
-    section: Option<&toml::Value>,
-    label: &str,
-    warnings: &mut Vec<String>,
-) -> BTreeMap<String, T> {
-    let mut out = BTreeMap::new();
-    let Some(table) = section.and_then(|v| v.as_table()) else {
-        if section.is_some() {
-            warnings.push(format!(
-                "config table [{label}] is not a table and was ignored"
-            ));
         }
-        return out;
-    };
-    for (name, val) in table {
-        match val.clone().try_into() {
-            Ok(t) => {
-                out.insert(name.clone(), t);
+    }
+
+    /// A table of named entries (`[jobs.<name>]`); invalid entries are dropped
+    /// one by one.
+    fn named<T: DeserializeOwned>(
+        &mut self,
+        section: Option<&toml::Value>,
+        label: &str,
+    ) -> BTreeMap<String, T> {
+        let mut out = BTreeMap::new();
+        let Some(table) = section.and_then(|v| v.as_table()) else {
+            if section.is_some() {
+                self.problems.push(format!(
+                    "config table [{label}] is not a table and was ignored"
+                ));
             }
-            Err(e) => warnings.push(format!(
-                "config entry [{label}.{name}] is invalid and was ignored: {e}"
-            )),
+            return out;
+        };
+        for (name, val) in table {
+            match self.entry(val, &format!("{label}.{name}")) {
+                Ok(t) => {
+                    out.insert(name.clone(), t);
+                }
+                Err(e) => self.problems.push(format!(
+                    "config entry [{label}.{name}] is invalid and was ignored: {e}"
+                )),
+            }
         }
+        out
     }
-    out
 }
 
-fn parse_tables(
-    doc: &toml::Value,
-    warnings: &mut Vec<String>,
-    redaction_invalid: &mut Option<String>,
-) -> Config {
-    let mut cfg = Config {
-        global: parse_table(doc, "global", warnings),
-        retention: parse_table(doc, "retention", warnings),
-        log: parse_table(doc, "log", warnings),
-        redaction: RedactionCfg::default(),
-        notify: parse_table(doc, "notify", warnings),
-        discord: BTreeMap::new(),
-        smtp: BTreeMap::new(),
-        jobs: BTreeMap::new(),
+/// Read a parsed TOML document into a [`Config`] without failing: unknown keys
+/// and per-table type errors become warnings (the table or entry falls back to
+/// its default / is dropped). Callers decide how strict to be about them.
+pub fn parse_document(doc: &toml::Value) -> Parsed {
+    let Some(root) = doc.as_table() else {
+        return Parsed::default();
+    };
+    let mut found = Findings::default();
+    let known = fields_of::<Doc>();
+    found.unknown.extend(
+        root.keys()
+            .filter(|k| !known.contains(&k.as_str()))
+            .map(|k| format!("unknown top-level table or key `{k}`")),
+    );
+
+    let mut config = Config {
+        global: found.section(root, "global"),
+        retention: found.section(root, "retention"),
+        log: found.section(root, "log"),
+        ..Config::default()
     };
     // [redaction] is security-relevant: a type error here must not silently
     // fall back to "no redaction" — it forces metadata-only mode instead.
-    if let Some(v) = get_table(doc, "redaction") {
-        match v.clone().try_into::<RedactionCfg>() {
-            Ok(r) => cfg.redaction = r,
-            Err(e) => {
-                *redaction_invalid = Some(format!("config table [redaction] is invalid: {e}"))
-            }
+    let mut redaction_invalid = None;
+    match root.get("redaction").map(|v| found.entry(v, "redaction")) {
+        None => {}
+        Some(Ok(r)) => config.redaction = r,
+        Some(Err(e)) => {
+            redaction_invalid = Some(format!("config table [redaction] is invalid: {e}"));
         }
     }
-    let reporters = get_table(doc, "reporters");
-    cfg.discord = parse_named_entries(
-        reporters
-            .and_then(|r| r.as_table())
-            .and_then(|t| t.get("discord")),
-        "reporters.discord",
-        warnings,
-    );
-    cfg.smtp = parse_named_entries(
-        reporters
-            .and_then(|r| r.as_table())
-            .and_then(|t| t.get("smtp")),
-        "reporters.smtp",
-        warnings,
-    );
-    cfg.jobs = parse_named_entries(get_table(doc, "jobs"), "jobs", warnings);
-    if let Some(t) = cfg.log.trim.as_deref()
-        && t != "head"
-    {
-        warnings.push(format!(
-            "config: log.trim={t:?} is not supported (only \"head\"); using \"head\""
-        ));
-    }
-    cfg
-}
-
-/// Parse a pre-parsed TOML document into a Config (exposed for tests and
-/// `config validate`, which need table parsing without file I/O).
-pub fn test_parse_tables(
-    doc: &toml::Value,
-    warnings: &mut Vec<String>,
-    redaction_invalid: &mut Option<String>,
-) -> Config {
-    parse_tables(doc, warnings, redaction_invalid)
-}
-
-const ROOT_KEYS: &[&str] = &[
-    "global",
-    "retention",
-    "log",
-    "redaction",
-    "notify",
-    "reporters",
-    "jobs",
-];
-const GLOBAL_KEYS: &[&str] = &[
-    "data_dir",
-    "host_name",
-    "capture_stdout",
-    "capture_stderr",
-    "capture_mode",
-    "capture_head_bytes",
-    "capture_tail_bytes",
-    "min_free_bytes",
-    "kill_grace",
-];
-const RETENTION_KEYS: &[&str] = &["max_age", "max_bytes"];
-const LOG_KEYS: &[&str] = &["path", "max_bytes", "trim"];
-const REDACTION_KEYS: &[&str] = &["literals", "regex"];
-const NOTIFY_KEYS: &[&str] = &["events", "reporters", "failure_output", "digest"];
-const DISCORD_KEYS: &[&str] = &["webhook_url", "max_message_chars", "events"];
-const SMTP_KEYS: &[&str] = &[
-    "host",
-    "port",
-    "tls",
-    "username",
-    "password",
-    "from",
-    "recipients",
-    "max_message_chars",
-    "events",
-];
-const JOB_KEYS: &[&str] = &[
-    "cwd",
-    "env",
-    "timeout",
-    "expected_duration",
-    "schedule_label",
-    "reporters",
-    "events",
-    "capture_stdout",
-    "capture_stderr",
-    "capture_mode",
-    "capture_head_bytes",
-    "capture_tail_bytes",
-    "kill_grace",
-    "failure_output",
-    "digest",
-];
-
-/// Walk the parsed document against the known-key schema, returning one
-/// message per unknown key, naming the key and the table it appeared in.
-pub fn unknown_keys(doc: &toml::Value) -> Vec<String> {
-    let mut found = Vec::new();
-    let Some(root) = doc.as_table() else {
-        return found;
-    };
-    let check =
-        |table: Option<&toml::Value>, allowed: &[&str], where_: &str, found: &mut Vec<String>| {
-            if let Some(t) = table.and_then(|v| v.as_table()) {
-                for k in t.keys() {
-                    if !allowed.contains(&k.as_str()) {
-                        found.push(format!("unknown key `{k}` in [{where_}]"));
-                    }
-                }
-            }
-        };
-    for k in root.keys() {
-        if !ROOT_KEYS.contains(&k.as_str()) {
-            found.push(format!("unknown top-level table or key `{k}`"));
-        }
-    }
-    check(root.get("global"), GLOBAL_KEYS, "global", &mut found);
-    check(
-        root.get("retention"),
-        RETENTION_KEYS,
-        "retention",
-        &mut found,
-    );
-    check(root.get("log"), LOG_KEYS, "log", &mut found);
-    check(
-        root.get("redaction"),
-        REDACTION_KEYS,
-        "redaction",
-        &mut found,
-    );
-    check(root.get("notify"), NOTIFY_KEYS, "notify", &mut found);
+    config.notify = found.section(root, "notify");
     if let Some(reporters) = root.get("reporters").and_then(|v| v.as_table()) {
         for (kind, entries) in reporters {
-            match kind.as_str() {
-                "discord" | "smtp" => {
-                    if let Some(map) = entries.as_table() {
-                        for (name, body) in map {
-                            let allowed = if kind == "discord" {
-                                DISCORD_KEYS
-                            } else {
-                                SMTP_KEYS
-                            };
-                            check(
-                                Some(body),
-                                allowed,
-                                &format!("reporters.{kind}.{name}"),
-                                &mut found,
-                            );
-                        }
-                    }
-                }
-                other => found.push(format!(
-                    "unknown reporter kind `{other}` in [reporters] (expected discord or smtp)"
+            let label = format!("reporters.{kind}");
+            match ReporterKind::parse(kind) {
+                Some(ReporterKind::Discord) => config.discord = found.named(Some(entries), &label),
+                Some(ReporterKind::Smtp) => config.smtp = found.named(Some(entries), &label),
+                None => found.unknown.push(format!(
+                    "unknown reporter kind `{kind}` in [reporters] (expected {})",
+                    ReporterKind::NAMES.join(" or ")
                 )),
             }
         }
     }
-    if let Some(jobs) = root.get("jobs").and_then(|v| v.as_table()) {
-        for (name, body) in jobs {
-            check(Some(body), JOB_KEYS, &format!("jobs.{name}"), &mut found);
-        }
+    config.jobs = found.named(root.get("jobs"), "jobs");
+    if let Some(t) = config.log.trim.as_deref()
+        && t != "head"
+    {
+        found.problems.push(format!(
+            "config: log.trim={t:?} is not supported (only \"head\"); using \"head\""
+        ));
     }
-    found
+
+    let mut warnings = found.unknown;
+    warnings.append(&mut found.problems);
+    Parsed {
+        config,
+        warnings,
+        redaction_invalid,
+    }
 }
 
 /// State directory resolution (SPEC §4): --data-dir > global.data_dir >
@@ -673,16 +835,12 @@ pub struct Effective {
     pub timeout: Option<Duration>,
     pub kill_grace: Duration,
     pub expected_duration: Option<Duration>,
-    /// True when --expected-duration came from the CLI flag, which implies
-    /// the user wants the long_run alert even without an events entry.
-    pub expected_from_cli: bool,
     pub capture_stdout: bool,
     pub capture_stderr: bool,
     pub capture_mode: CaptureMode,
     pub capture_head_bytes: u64,
     pub capture_tail_bytes: u64,
     pub min_free_bytes: u64,
-    pub failure_output: bool,
     pub schedule_label: Option<String>,
 }
 
@@ -712,19 +870,18 @@ pub fn resolve_effective(cfg: &Config, job_id: &str, cli: &CliOverrides) -> Effe
         expected_duration: cli
             .expected_duration
             .or_else(|| job.and_then(|j| j.expected_duration.map(|d| d.0))),
-        expected_from_cli: cli.expected_duration.is_some(),
         capture_stdout: job
             .and_then(|j| j.capture_stdout)
             .or(g.capture_stdout)
-            .unwrap_or(true),
+            .unwrap_or(DEFAULT_CAPTURE_STDOUT),
         capture_stderr: job
             .and_then(|j| j.capture_stderr)
             .or(g.capture_stderr)
-            .unwrap_or(true),
+            .unwrap_or(DEFAULT_CAPTURE_STDERR),
         capture_mode: job
             .and_then(|j| j.capture_mode)
             .or(g.capture_mode)
-            .unwrap_or(CaptureMode::Capped),
+            .unwrap_or(DEFAULT_CAPTURE_MODE),
         capture_head_bytes: job
             .and_then(|j| j.capture_head_bytes)
             .or(g.capture_head_bytes)
@@ -736,50 +893,43 @@ pub fn resolve_effective(cfg: &Config, job_id: &str, cli: &CliOverrides) -> Effe
             .map(|b| b.0)
             .unwrap_or(DEFAULT_CAPTURE_TAIL),
         min_free_bytes: g.min_free_bytes.map(|b| b.0).unwrap_or(DEFAULT_MIN_FREE),
-        failure_output: job
-            .and_then(|j| j.failure_output)
-            .or(cfg.notify.failure_output)
-            .unwrap_or(true),
         schedule_label: job.and_then(|j| j.schedule_label.clone()),
     }
 }
 
-/// Operational log path: log.path or `<state-dir>/uatu.jsonl`.
-pub fn resolve_log_path(cfg: &Config, state_dir: &Path) -> PathBuf {
-    match &cfg.log.path {
-        Some(p) => expand_tilde(p),
-        None => state_dir.join("uatu.jsonl"),
+fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if r == 0 {
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..end])
+            && !s.is_empty()
+        {
+            return s.to_string();
+        }
     }
+    "unknown-host".to_string()
 }
 
-pub fn log_max_bytes(cfg: &Config) -> u64 {
-    cfg.log.max_bytes.map(|b| b.0).unwrap_or(DEFAULT_LOG_MAX)
-}
-
-pub fn digest_period(cfg: &Config, job_id: &str) -> DigestPeriod {
-    cfg.jobs
-        .get(job_id)
-        .and_then(|j| j.digest)
-        .or(cfg.notify.digest)
-        .unwrap_or(DigestPeriod::Off)
+fn expand_tilde(path: &str) -> PathBuf {
+    if path == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return Path::new(&home).join(rest);
+    }
+    PathBuf::from(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn parse(text: &str) -> LoadOutcome {
-        let doc: toml::Value = toml::from_str(text).unwrap();
-        let mut out = LoadOutcome {
-            path: None,
-            config: Config::default(),
-            warnings: Vec::new(),
-            invalid: None,
-            redaction_invalid: None,
-        };
-        out.warnings.extend(unknown_keys(&doc));
-        out.config = parse_tables(&doc, &mut out.warnings, &mut out.redaction_invalid);
-        out
+    fn parse(text: &str) -> Parsed {
+        parse_document(&toml::from_str(text).unwrap())
     }
 
     #[test]
@@ -807,7 +957,6 @@ wrong = 1
     #[test]
     fn bad_table_falls_back_and_warns() {
         let out = parse("[retention]\nmax_age = \"3x\"\n");
-        assert!(out.invalid.is_none());
         assert!(out.warnings.iter().any(|w| w.contains("[retention]")));
         assert_eq!(out.config.retention_max_age(), DEFAULT_RETENTION_AGE);
     }
@@ -833,13 +982,11 @@ cwd = "/from-job"
 "#,
         );
         let cfg = out.config;
-        // job overrides global:
         let eff = resolve_effective(&cfg, "j", &CliOverrides::default());
         assert_eq!(eff.kill_grace, Duration::from_secs(20));
         assert_eq!(eff.timeout, Some(Duration::from_secs(3600)));
         assert!(!eff.capture_stdout, "global capture_stdout=false applies");
         assert_eq!(eff.cwd, Some(PathBuf::from("/from-job")));
-        // CLI overrides job, and --env merges per key:
         let cli = CliOverrides {
             cwd: Some(PathBuf::from("/from-cli")),
             env: vec![("A".into(), "cli".into()), ("C".into(), "cli".into())],
@@ -854,7 +1001,6 @@ cwd = "/from-job"
         assert_eq!(eff.env.get("A").unwrap(), "cli");
         assert_eq!(eff.env.get("B").unwrap(), "job");
         assert_eq!(eff.env.get("C").unwrap(), "cli");
-        // unmatched job falls back to global/default:
         let eff = resolve_effective(&cfg, "other", &CliOverrides::default());
         assert_eq!(eff.kill_grace, Duration::from_secs(10));
         assert_eq!(eff.timeout, None);
@@ -892,9 +1038,9 @@ digest = "off"
 "#,
         );
         let cfg = out.config;
-        assert_eq!(digest_period(&cfg, "other"), DigestPeriod::Hourly);
-        assert_eq!(digest_period(&cfg, "fast"), DigestPeriod::Daily);
-        assert_eq!(digest_period(&cfg, "immediate"), DigestPeriod::Off);
+        assert_eq!(cfg.digest_period("other"), DigestPeriod::Hourly);
+        assert_eq!(cfg.digest_period("fast"), DigestPeriod::Daily);
+        assert_eq!(cfg.digest_period("immediate"), DigestPeriod::Off);
 
         let ms = 1_700_000_000_000; // 2023-11-14T22:13:20Z
         let (week_start, week_end) = DigestPeriod::Weekly.window_for(ms).unwrap();
@@ -909,11 +1055,191 @@ digest = "off"
     #[test]
     fn sample_config_from_spec_parses_clean() {
         let out = parse(include_str!("sample_config_test.toml"));
-        assert!(out.invalid.is_none());
         assert!(out.redaction_invalid.is_none());
         assert_eq!(out.warnings, Vec::<String>::new());
         assert_eq!(out.config.discord.len(), 1);
         assert_eq!(out.config.smtp.len(), 1);
         assert!(out.config.jobs.contains_key("nightly-backup"));
+    }
+
+    #[test]
+    fn unknown_root_key_and_reporter_kind_are_named() {
+        let out = parse("[globl]\n[reporters.slack.s]\nurl = \"x\"\n");
+        assert_eq!(
+            out.warnings,
+            vec![
+                "unknown top-level table or key `globl`".to_string(),
+                "unknown reporter kind `slack` in [reporters] (expected discord or smtp)"
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_vocabulary_value_names_the_valid_ones() {
+        let out = parse("[global]\ncapture_mode = \"some\"\n");
+        let joined = out.warnings.join("\n");
+        assert!(
+            joined.contains("invalid capture mode \"some\" (valid: capped, full, off)"),
+            "{joined}"
+        );
+        let out = parse("[notify]\ndigest = \"disabled\"\n");
+        assert_eq!(out.config.notify.digest, Some(DigestPeriod::Off));
+    }
+
+    fn assert_round_trips(cfg: &Config) -> String {
+        let text = cfg.to_toml();
+        let back = parse(&text);
+        assert_eq!(back.warnings, Vec::<String>::new(), "rendered:\n{text}");
+        assert!(back.redaction_invalid.is_none(), "rendered:\n{text}");
+        assert_eq!(&back.config, cfg, "rendered:\n{text}");
+        text
+    }
+
+    #[test]
+    fn duration_and_byte_size_display_parses_back() {
+        for ms in [0u64, 1, 999, 1_000, 90_000, 3_600_000, 86_400_000] {
+            let s = Dur(Duration::from_millis(ms)).to_string();
+            assert_eq!(
+                parse_duration(&s).unwrap(),
+                Duration::from_millis(ms),
+                "{s}"
+            );
+        }
+        for n in [
+            0u64,
+            512,
+            1_024,
+            65_536,
+            1 << 20,
+            100_000_000,
+            1_000_000_000,
+            123_457,
+        ] {
+            let s = ByteSize(n).to_string();
+            assert_eq!(parse_bytes(&s).unwrap(), n, "{s}");
+        }
+        assert_eq!(Dur(Duration::from_secs(5400)).to_string(), "90m");
+        assert_eq!(ByteSize(65_536).to_string(), "64KiB");
+        assert_eq!(ByteSize(50_000_000).to_string(), "50MB");
+    }
+
+    #[test]
+    fn full_config_round_trips_through_toml() {
+        let mut cfg = Config::default();
+        cfg.global.data_dir = Some("~/state".into());
+        cfg.global.host_name = Some("prod-1".into());
+        cfg.global.capture_stdout = Some(false);
+        cfg.global.capture_mode = Some(CaptureMode::Capped);
+        cfg.global.capture_head_bytes = Some(ByteSize(65_536));
+        cfg.global.min_free_bytes = Some(ByteSize(123_457));
+        cfg.global.kill_grace = Some(Dur(Duration::from_secs(45)));
+        cfg.retention.max_age = Some(Dur(Duration::from_secs(30 * 86_400)));
+        cfg.retention.max_bytes = Some(ByteSize(1_000_000_000));
+        cfg.log.path = Some("/var/log/uatu.jsonl".into());
+        cfg.log.max_bytes = Some(ByteSize(50_000_000));
+        cfg.log.trim = Some("head".into());
+        cfg.redaction.literals = vec!["s3cret".into()];
+        cfg.redaction.regex = vec![r"password=\S+".into()];
+        cfg.notify.events = Some(vec!["failure".into(), "recovery".into()]);
+        cfg.notify.reporters = Some(vec!["discord.default".into(), "smtp.ops".into()]);
+        cfg.notify.failure_output = Some(true);
+        cfg.notify.digest = Some(DigestPeriod::Daily);
+        cfg.discord.insert(
+            "default".into(),
+            DiscordCfg {
+                webhook_url: "https://discord.com/api/webhooks/1/abc".into(),
+                max_message_chars: Some(3500),
+                events: Some(vec!["failure".into()]),
+            },
+        );
+        cfg.smtp.insert(
+            "ops".into(),
+            SmtpCfg {
+                host: "smtp.example.com".into(),
+                port: Some(587),
+                tls: Some(SmtpTls::None),
+                username: Some("uatu@example.com".into()),
+                password: Some("pw".into()),
+                from: "uatu@example.com".into(),
+                recipients: vec!["ops@example.com".into(), "oncall@example.com".into()],
+                max_message_chars: None,
+                events: Some(Vec::new()),
+            },
+        );
+        cfg.jobs.insert(
+            "nightly-backup".into(),
+            JobCfg {
+                cwd: Some("/srv/app".into()),
+                env: BTreeMap::from([
+                    ("RUST_LOG".to_string(), "info".to_string()),
+                    ("EMPTY".to_string(), String::new()),
+                ]),
+                timeout: Some(Dur(Duration::from_secs(7200))),
+                expected_duration: Some(Dur(Duration::from_millis(1500))),
+                schedule_label: Some("nightly at 02:00".into()),
+                reporters: Some(vec!["discord.default".into()]),
+                events: Some(vec!["failure".into(), "recovery".into()]),
+                capture_stderr: Some(false),
+                capture_mode: Some(CaptureMode::Full),
+                capture_tail_bytes: Some(ByteSize(1 << 20)),
+                kill_grace: Some(Dur(Duration::from_secs(5))),
+                failure_output: Some(false),
+                digest: Some(DigestPeriod::Weekly),
+                ..Default::default()
+            },
+        );
+        assert_round_trips(&cfg);
+    }
+
+    #[test]
+    fn dotted_names_round_trip_as_single_keys() {
+        let mut cfg = Config::default();
+        cfg.discord.insert(
+            "team.alpha".into(),
+            DiscordCfg {
+                webhook_url: "https://discord.com/api/webhooks/1/x".into(),
+                max_message_chars: None,
+                events: None,
+            },
+        );
+        cfg.jobs.insert(
+            "web.api".into(),
+            JobCfg {
+                schedule_label: Some("hourly".into()),
+                ..Default::default()
+            },
+        );
+        assert_round_trips(&cfg);
+    }
+
+    #[test]
+    fn quotes_backslashes_and_control_chars_round_trip() {
+        let mut cfg = Config::default();
+        cfg.redaction.literals = vec![
+            "secret\u{7f}tail".into(),
+            "a\u{1}b".into(),
+            "line\nbreak\ttab\r".into(),
+            "it's \"quoted\"".into(),
+            "'''".into(),
+        ];
+        cfg.global.host_name = Some("pw\\with\\slashes".into());
+        cfg.jobs.insert(
+            "j".into(),
+            JobCfg {
+                env: BTreeMap::from([("A".to_string(), "x = \"y\" # z".to_string())]),
+                ..Default::default()
+            },
+        );
+        assert_round_trips(&cfg);
+    }
+
+    #[test]
+    fn unset_sections_are_not_rendered() {
+        assert_eq!(assert_round_trips(&Config::default()), "");
+        let mut cfg = Config::default();
+        cfg.retention.max_age = Some(Dur(Duration::from_secs(60)));
+        let text = assert_round_trips(&cfg);
+        assert_eq!(text.matches('[').count(), 1, "only [retention]:\n{text}");
     }
 }

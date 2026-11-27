@@ -1,85 +1,42 @@
 //! `uatu flush` (SPEC §3): reconcile stale runs, requeue orphans, retry due
 //! deliveries, prune — all under the advisory flush lock.
 
-use std::path::PathBuf;
-use std::time::Duration;
-
-use crate::commands::open_for_inspection;
-use crate::lock;
+use crate::commands::{CmdResult, StateArgs};
 use crate::report::{self, DeliverCtx, Sender};
+use crate::util::warn;
 use crate::{liveness, reconcile};
 
+#[derive(clap::Args)]
 pub struct FlushArgs {
-    pub config: Option<PathBuf>,
-    pub data_dir: Option<PathBuf>,
+    #[command(flatten)]
+    pub state: StateArgs,
 }
 
-pub fn cmd_flush(args: FlushArgs) -> i32 {
-    let opened = match open_for_inspection(args.config.as_deref(), args.data_dir.as_deref(), true) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("uatu: error: {e}");
-            return 1;
-        }
+pub fn cmd_flush(args: FlushArgs) -> CmdResult {
+    let opened = args.state.open_quietly()?;
+    let (cfg, state) = (&opened.config, &opened.state);
+
+    // If somebody else holds the lock for the whole wait, they are doing the
+    // work — exit 0 with a notice.
+    let Some(_lock) = state.flush_lock()? else {
+        println!("uatu: flush lock is held by another process; assuming it is doing the work");
+        return Ok(0);
     };
 
-    // Serialize with other flushers/pruners; if somebody else holds the lock
-    // for the whole wait, they are doing the work — exit 0 with a notice.
-    let guard = match lock::acquire_wait(&opened.paths.lock, Duration::from_secs(10)) {
-        Ok(Some(g)) => g,
-        Ok(None) => {
-            println!("uatu: flush lock is held by another process; assuming it is doing the work");
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("uatu: error: cannot acquire flush lock: {e}");
-            return 1;
-        }
-    };
-
-    let db = opened.db;
-    let cfg = opened.config;
-    let oplog = opened.oplog;
-    let redactor = opened.redactor;
-    reconcile::reconcile(&db, &cfg, &oplog);
-
+    if let Err(e) = reconcile::reconcile(&state.db, cfg, &state.oplog) {
+        warn(format_args!("reconcile failed: {e}"));
+    }
     match Sender::new() {
         Ok(sender) => {
-            let ctx = DeliverCtx {
-                db: &db,
-                cfg: &cfg,
-                oplog: &oplog,
-                sender: &sender,
-                host: cfg.host_name(),
-                redactor: &redactor,
-            };
-            let me = liveness::current();
-            report::deliver_due(&ctx, &me, None);
+            let ctx = DeliverCtx::new(&state.db, cfg, &state.oplog, &sender, &opened.redactor);
+            if let Err(e) = report::deliver_due(&ctx, &liveness::current(), None) {
+                warn(format_args!("cannot read queued deliveries: {e}"));
+            }
         }
-        Err(e) => eprintln!("uatu: warning: {e}; queued deliveries left for next flush"),
+        Err(e) => warn(format_args!("{e}; queued deliveries left for next flush")),
     }
-
-    match crate::db::prune(
-        &db,
-        &opened.paths.output,
-        cfg.retention_max_age(),
-        cfg.retention_max_bytes(),
-        false,
-    ) {
-        Ok(r) if !r.is_empty() => oplog.info(
-            "prune_completed",
-            &format!(
-                "pruned {} aged runs, {} output dirs, {} freed",
-                r.aged_runs.len(),
-                r.output_pruned_runs.len(),
-                crate::util::format_bytes(r.bytes_freed)
-            ),
-            &[],
-        ),
-        Ok(_) => {}
-        Err(e) => eprintln!("uatu: warning: prune failed: {e}"),
+    if let Err(e) = state.prune(cfg, false) {
+        warn(format_args!("prune failed: {e}"));
     }
-
-    drop(guard);
-    0
+    Ok(0)
 }

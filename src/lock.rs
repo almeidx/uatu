@@ -25,7 +25,6 @@ pub fn try_acquire(path: &Path) -> std::io::Result<Option<FlushLock>> {
     }
 }
 
-/// Poll for the lock until `timeout` elapses.
 pub fn acquire_wait(path: &Path, timeout: Duration) -> std::io::Result<Option<FlushLock>> {
     let deadline = Instant::now() + timeout;
     loop {

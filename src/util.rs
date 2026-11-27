@@ -1,4 +1,6 @@
-//! Duration / byte-size parsing and formatting, plus timestamp helpers.
+//! Shared leaf helpers: the `uatu:` stderr diagnostics convention, the
+//! `string_enum!` vocabulary macro, duration / byte-size parsing and
+//! formatting, and timestamp helpers.
 //!
 //! Formats per SPEC §4: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
@@ -7,6 +9,110 @@
 use std::time::Duration;
 
 use jiff::Timestamp;
+
+/// Every uatu message on stderr carries this prefix so cron mail can tell
+/// uatu's own diagnostics from the job's output.
+pub fn warn(msg: impl std::fmt::Display) {
+    eprintln!("uatu: warning: {msg}");
+}
+
+pub fn error(msg: impl std::fmt::Display) {
+    eprintln!("uatu: error: {msg}");
+}
+
+/// Declares a fieldless enum whose variants each have one canonical name
+/// (plus optional accepted aliases). The declaration is the single source for
+/// `ALL`, `NAMES`, `as_str`, `parse`, `Display` and the string-typed serde
+/// impls, so a vocabulary can never drift between its spellings.
+macro_rules! string_enum {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $name:ident ($what:literal) {
+            $( $variant:ident => $str:literal $(| $alias:literal)* ),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        $vis enum $name {
+            $( $variant ),+
+        }
+
+        impl $name {
+            // Not every vocabulary enumerates itself.
+            #[allow(dead_code)]
+            pub const ALL: &'static [$name] = &[ $( $name::$variant ),+ ];
+            #[allow(dead_code)]
+            pub const NAMES: &'static [&'static str] = &[ $( $str ),+ ];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $( $name::$variant => $str ),+
+                }
+            }
+
+            pub fn parse(s: &str) -> Option<$name> {
+                match s {
+                    $( $str $(| $alias)* => Some($name::$variant), )+
+                    _ => None,
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl serde::Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                s.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let s = <String as serde::Deserialize>::deserialize(d)?;
+                $name::parse(&s).ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "invalid {} {s:?} (valid: {})",
+                        $what,
+                        $name::NAMES.join(", ")
+                    ))
+                })
+            }
+        }
+    };
+}
+pub(crate) use string_enum;
+
+/// Parse a `NAME=value` environment assignment (the `--env` argument). The
+/// name must be a POSIX variable name, `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn parse_env_assignment(s: &str) -> Result<(String, String), String> {
+    let Some((name, value)) = s.split_once('=') else {
+        return Err(format!("invalid --env {s:?}: expected K=V"));
+    };
+    let valid = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(format!("invalid environment variable name {name:?}"));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+/// Keep at most `max_chars` characters, ending in `…` when cut.
+pub fn ellipsize(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    s.chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>()
+        + "…"
+}
 
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
@@ -123,56 +229,6 @@ pub fn rfc3339(ms: i64) -> String {
     }
 }
 
-/// Host-local rendering for email bodies (SPEC §8).
-pub fn local_time(ms: i64) -> String {
-    match Timestamp::from_millisecond(ms) {
-        Ok(ts) => ts
-            .to_zoned_datetime(jiff::tz::TimeZone::system())
-            .strftime("%Y-%m-%d %H:%M:%S %:z")
-            .to_string(),
-        Err(_) => format!("<invalid timestamp {ms}>"),
-    }
-}
-
-pub fn hostname() -> String {
-    let mut buf = [0u8; 256];
-    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if r == 0 {
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        if let Ok(s) = std::str::from_utf8(&buf[..end])
-            && !s.is_empty()
-        {
-            return s.to_string();
-        }
-    }
-    "unknown-host".to_string()
-}
-
-/// Expand a leading `~/` to the user's home directory.
-pub fn expand_tilde(path: &str) -> std::path::PathBuf {
-    if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home);
-        }
-    } else if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return std::path::Path::new(&home).join(rest);
-    }
-    std::path::PathBuf::from(path)
-}
-
-/// Keep the last `max_chars` characters of `s`, prefixing a truncation note.
-pub fn tail_chars(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    let skip = count - max_chars;
-    let tail: String = s.chars().skip(skip).collect();
-    format!("…[{skip} chars truncated]…{tail}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,14 +270,6 @@ mod tests {
         assert_eq!(format_duration_ms(42_000), "42s");
         assert_eq!(format_duration_ms(3_920_000), "1h 5m 20s");
         assert_eq!(format_duration_ms(90_061_000), "1d 1h 1m 1s");
-    }
-
-    #[test]
-    fn tail_chars_truncates_front() {
-        assert_eq!(tail_chars("hello", 10), "hello");
-        let t = tail_chars("abcdefghij", 4);
-        assert!(t.ends_with("ghij"));
-        assert!(t.contains("truncated"));
     }
 
     #[test]

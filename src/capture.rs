@@ -2,7 +2,7 @@
 //! thread per stream, fed chunks over an unbounded channel so passthrough
 //! never waits on line assembly, redaction, or disk I/O.
 //!
-//! `capped` mode keeps the first `head_bytes` on disk as the run progresses
+//! `Keep::Capped` keeps the first `head_bytes` on disk as the run progresses
 //! plus the last `tail_bytes` in an in-memory ring written at run end, with a
 //! truncation marker recording the omitted byte count. Capture write errors
 //! degrade that stream only (SPEC §6 mid-run I/O failure).
@@ -13,23 +13,16 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::thread::JoinHandle;
 
-use crate::config::CaptureMode;
 use crate::db::CaptureMeta;
 use crate::redact::{LINE_BUF_CAP, LineAssembler, Redactor};
 
-pub struct CaptureTask {
-    pub handle: JoinHandle<CaptureMeta>,
-}
-
-pub struct CaptureSpec {
-    pub mode: CaptureMode,
-    pub head_bytes: u64,
-    pub tail_bytes: u64,
-    pub path: PathBuf,
+#[derive(Clone, Copy)]
+pub enum Keep {
+    Full,
+    Capped { head_bytes: u64, tail_bytes: u64 },
 }
 
 struct Ring {
@@ -39,14 +32,6 @@ struct Ring {
 }
 
 impl Ring {
-    fn new(cap: usize) -> Ring {
-        Ring {
-            buf: VecDeque::new(),
-            cap,
-            total_pushed: 0,
-        }
-    }
-
     fn push(&mut self, data: &[u8]) {
         self.total_pushed += data.len() as u64;
         if self.cap == 0 {
@@ -69,23 +54,56 @@ impl Ring {
     }
 }
 
+struct Capped {
+    head_remaining: u64,
+    tail: Ring,
+}
+
 struct Sink {
-    mode: CaptureMode,
+    /// `None` once the stream has degraded.
     file: Option<File>,
     path: PathBuf,
-    head_remaining: u64,
-    ring: Ring,
+    /// `None` stores everything.
+    capped: Option<Capped>,
     stored: u64,
     omitted: u64,
     reason: Option<String>,
 }
 
 impl Sink {
-    fn degrade(&mut self, why: String) {
-        if self.reason.is_none() {
-            self.reason = Some(why);
+    fn open(keep: Keep, path: PathBuf) -> Sink {
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path);
+        let (file, reason) = match opened {
+            Ok(f) => (Some(f), None),
+            // Degraded from the start; keep consuming to count bytes.
+            Err(e) => (None, Some(format!("cannot open capture file: {e}"))),
+        };
+        Sink {
+            file,
+            path,
+            capped: match keep {
+                Keep::Full => None,
+                Keep::Capped {
+                    head_bytes,
+                    tail_bytes,
+                } => Some(Capped {
+                    head_remaining: head_bytes,
+                    tail: Ring {
+                        buf: VecDeque::new(),
+                        cap: tail_bytes as usize,
+                        total_pushed: 0,
+                    },
+                }),
+            },
+            stored: 0,
+            omitted: 0,
+            reason,
         }
-        self.file = None;
     }
 
     fn write_file(&mut self, data: &[u8]) -> bool {
@@ -95,50 +113,48 @@ impl Sink {
                     self.stored += data.len() as u64;
                     return true;
                 }
-                Err(e) => self.degrade(format!("capture write error: {e}")),
+                Err(e) => {
+                    self.reason
+                        .get_or_insert_with(|| format!("capture write error: {e}"));
+                    self.file = None;
+                }
             }
         }
         false
     }
 
     /// One redacted line (or fragment) arrives here.
-    fn accept(&mut self, data: &[u8]) {
-        match self.mode {
-            CaptureMode::Off => {}
-            CaptureMode::Full => {
-                if self.file.is_some() {
-                    self.write_file(data);
-                } else {
-                    self.omitted += data.len() as u64;
-                }
+    fn accept(&mut self, mut data: &[u8]) {
+        if self.file.is_none() {
+            self.omitted += data.len() as u64;
+            return;
+        }
+        let head = match &self.capped {
+            None => data.len(),
+            Some(capped) => (capped.head_remaining as usize).min(data.len()),
+        };
+        if head > 0 {
+            if !self.write_file(&data[..head]) {
+                self.omitted += data.len() as u64;
+                return;
             }
-            CaptureMode::Capped => {
-                if self.reason.is_some() {
-                    self.omitted += data.len() as u64;
-                    return;
-                }
-                let mut data = data;
-                if self.head_remaining > 0 {
-                    let take = (self.head_remaining as usize).min(data.len());
-                    if self.write_file(&data[..take]) {
-                        self.head_remaining -= take as u64;
-                        data = &data[take..];
-                    } else {
-                        self.omitted += data.len() as u64;
-                        return;
-                    }
-                }
-                if !data.is_empty() {
-                    self.ring.push(data);
-                }
+            data = &data[head..];
+        }
+        if let Some(capped) = &mut self.capped {
+            capped.head_remaining -= head as u64;
+            if !data.is_empty() {
+                capped.tail.push(data);
             }
         }
     }
 
     fn finalize(mut self) -> CaptureMeta {
-        if self.mode == CaptureMode::Capped {
-            if self.reason.is_none() && self.ring.total_pushed > 0 {
-                let omitted = self.ring.omitted();
+        if let Some(capped) = self.capped.take() {
+            if self.reason.is_some() {
+                // Degraded: anything still in the ring is lost too.
+                self.omitted += capped.tail.total_pushed;
+            } else if capped.tail.total_pushed > 0 {
+                let omitted = capped.tail.omitted();
                 if omitted > 0 {
                     let marker =
                         format!("\n--- uatu: {omitted} bytes omitted (capped capture) ---\n");
@@ -146,28 +162,19 @@ impl Sink {
                     // marker bytes are bookkeeping, not stored content
                     self.stored = self.stored.saturating_sub(marker.len() as u64);
                 }
-                let (a, b) = self.ring.buf.as_slices();
-                let (a, b) = (a.to_vec(), b.to_vec());
-                self.write_file(&a);
-                self.write_file(&b);
+                let (a, b) = capped.tail.buf.as_slices();
+                self.write_file(a);
+                self.write_file(b);
                 self.omitted += omitted;
-            } else if self.reason.is_some() {
-                // Degraded: anything still in the ring is lost too.
-                self.omitted += self.ring.total_pushed;
             }
         }
         if let Some(f) = self.file.take() {
             let _ = f.sync_data();
         }
-        let have_file = self.mode != CaptureMode::Off
-            && (self.stored > 0 || self.reason.is_none() || self.path.exists());
+        let have_file = self.stored > 0 || self.reason.is_none() || self.path.exists();
         CaptureMeta {
-            path: if have_file {
-                Some(self.path.to_string_lossy().into_owned())
-            } else {
-                None
-            },
-            bytes_total: 0, // filled by the caller from the pump's raw counter
+            path: have_file.then(|| self.path.to_string_lossy().into_owned()),
+            bytes_total: 0, // the pump owns the raw byte counter; its caller fills this in
             bytes_stored: self.stored,
             bytes_omitted: self.omitted,
             reason: self.reason,
@@ -176,90 +183,30 @@ impl Sink {
 }
 
 /// Spawn the capture thread for one stream. `rx` receives raw chunks from the
-/// pump; `raw_total` is the pump's raw byte counter, merged into the metadata
-/// at the end.
+/// pump. The returned metadata leaves `bytes_total` at 0: only the pump's
+/// owner knows the raw byte count.
 pub fn spawn_capture(
-    spec: CaptureSpec,
+    keep: Keep,
+    path: PathBuf,
     redactor: Arc<Redactor>,
     rx: Receiver<Vec<u8>>,
-    raw_total: Arc<AtomicU64>,
-) -> std::io::Result<CaptureTask> {
-    let handle = crate::worker::spawn("uatu-capture", move || {
-        let file = if spec.mode == CaptureMode::Off {
-            None
-        } else {
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&spec.path)
-            {
-                Ok(f) => Some(f),
-                Err(_) if spec.mode == CaptureMode::Off => None,
-                Err(e) => {
-                    // Degraded from the start; keep consuming to count bytes.
-                    let mut sink = Sink {
-                        mode: spec.mode,
-                        file: None,
-                        path: spec.path.clone(),
-                        head_remaining: spec.head_bytes,
-                        ring: Ring::new(0),
-                        stored: 0,
-                        omitted: 0,
-                        reason: Some(format!("cannot open capture file: {e}")),
-                    };
-                    drain(&mut sink, &redactor, rx);
-                    let mut meta = sink.finalize();
-                    meta.bytes_total = raw_total.load(Ordering::SeqCst);
-                    return meta;
-                }
+) -> std::io::Result<JoinHandle<CaptureMeta>> {
+    crate::worker::spawn("uatu-capture", move || {
+        let mut sink = Sink::open(keep, path);
+        let mut asm = LineAssembler::new(LINE_BUF_CAP);
+        let mut emit = |line: &[u8], complete: bool| {
+            let mut red = redactor.redact_bytes(line).into_owned();
+            if complete {
+                red.push(b'\n');
             }
+            sink.accept(&red);
         };
-        let mut sink = Sink {
-            mode: spec.mode,
-            file,
-            path: spec.path.clone(),
-            head_remaining: spec.head_bytes,
-            ring: Ring::new(spec.tail_bytes as usize),
-            stored: 0,
-            omitted: 0,
-            reason: None,
-        };
-        drain(&mut sink, &redactor, rx);
-        let sink = std::mem::replace(
-            &mut sink,
-            Sink {
-                mode: CaptureMode::Off,
-                file: None,
-                path: PathBuf::new(),
-                head_remaining: 0,
-                ring: Ring::new(0),
-                stored: 0,
-                omitted: 0,
-                reason: None,
-            },
-        );
-        let mut meta = sink.finalize();
-        meta.bytes_total = raw_total.load(Ordering::SeqCst);
-        meta
-    })?;
-    Ok(CaptureTask { handle })
-}
-
-fn drain(sink: &mut Sink, redactor: &Redactor, rx: Receiver<Vec<u8>>) {
-    let mut asm = LineAssembler::new(LINE_BUF_CAP);
-    let mut emit = |line: &[u8], complete: bool| {
-        let mut red = redactor.redact_bytes(line).into_owned();
-        if complete {
-            red.push(b'\n');
+        for chunk in rx {
+            asm.push(&chunk, &mut emit);
         }
-        sink.accept(&red);
-    };
-    for chunk in rx {
-        asm.push(&chunk, &mut emit);
-    }
-    asm.finish(&mut emit);
+        asm.finish(&mut emit);
+        sink.finalize()
+    })
 }
 
 #[cfg(test)]
@@ -268,44 +215,34 @@ mod tests {
     use std::sync::mpsc;
 
     fn run_capture(
-        mode: CaptureMode,
-        head: u64,
-        tail: u64,
+        keep: Keep,
         chunks: Vec<Vec<u8>>,
         redactor: Redactor,
     ) -> (CaptureMeta, PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stdout.log");
         let (tx, rx) = mpsc::channel();
-        let raw = Arc::new(AtomicU64::new(0));
-        for c in &chunks {
-            raw.fetch_add(c.len() as u64, Ordering::SeqCst);
-        }
-        let task = spawn_capture(
-            CaptureSpec {
-                mode,
-                head_bytes: head,
-                tail_bytes: tail,
-                path: path.clone(),
-            },
-            Arc::new(redactor),
-            rx,
-            raw,
-        )
-        .unwrap();
+        let task = spawn_capture(keep, path.clone(), Arc::new(redactor), rx).unwrap();
         for c in chunks {
             tx.send(c).unwrap();
         }
         drop(tx);
-        let meta = task.handle.join().unwrap();
+        let meta = task.join().unwrap();
         (meta, path, dir)
+    }
+
+    fn capped(head_bytes: u64, tail_bytes: u64) -> Keep {
+        Keep::Capped {
+            head_bytes,
+            tail_bytes,
+        }
     }
 
     #[test]
     fn capped_head_marker_tail_accounting() {
         // 10-byte head, 10-byte tail, 35 bytes of lines -> omitted 15.
         let lines: Vec<Vec<u8>> = (0..7).map(|i| format!("li{i}e\n").into_bytes()).collect();
-        let (meta, path, _d) = run_capture(CaptureMode::Capped, 10, 10, lines, Redactor::empty());
+        let (meta, path, _d) = run_capture(capped(10, 10), lines, Redactor::empty());
         let content = std::fs::read(&path).unwrap();
         let text = String::from_utf8_lossy(&content);
         assert!(text.starts_with("li0e\nli1e\n"), "head kept: {text}");
@@ -314,7 +251,6 @@ mod tests {
             "{text}"
         );
         assert!(text.ends_with("li5e\nli6e\n"), "tail kept: {text}");
-        assert_eq!(meta.bytes_total, 35);
         assert_eq!(meta.bytes_stored, 20);
         assert_eq!(meta.bytes_omitted, 15);
         assert!(meta.reason.is_none());
@@ -323,9 +259,7 @@ mod tests {
     #[test]
     fn capped_small_output_stored_whole() {
         let (meta, path, _d) = run_capture(
-            CaptureMode::Capped,
-            1024,
-            1024,
+            capped(1024, 1024),
             vec![b"hello\nworld\n".to_vec()],
             Redactor::empty(),
         );
@@ -337,13 +271,8 @@ mod tests {
     #[test]
     fn redaction_applied_before_disk() {
         let red = Redactor::new(&["token123".into()], &[], &[]).unwrap();
-        let (_meta, path, _d) = run_capture(
-            CaptureMode::Full,
-            0,
-            0,
-            vec![b"the token123 leaked\n".to_vec()],
-            red,
-        );
+        let (_meta, path, _d) =
+            run_capture(Keep::Full, vec![b"the token123 leaked\n".to_vec()], red);
         let content = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, "the [REDACTED] leaked\n");
     }
@@ -353,7 +282,7 @@ mod tests {
         let chunks: Vec<Vec<u8>> = (0..100)
             .map(|i| format!("line {i}\n").into_bytes())
             .collect();
-        let (meta, path, _d) = run_capture(CaptureMode::Full, 0, 0, chunks, Redactor::empty());
+        let (meta, path, _d) = run_capture(Keep::Full, chunks, Redactor::empty());
         assert_eq!(meta.bytes_stored, std::fs::metadata(&path).unwrap().len());
         assert_eq!(meta.bytes_omitted, 0);
     }
@@ -363,24 +292,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing-dir").join("stdout.log");
         let (tx, rx) = mpsc::channel();
-        let raw = Arc::new(AtomicU64::new(6));
-        let task = spawn_capture(
-            CaptureSpec {
-                mode: CaptureMode::Capped,
-                head_bytes: 10,
-                tail_bytes: 10,
-                path,
-            },
-            Arc::new(Redactor::empty()),
-            rx,
-            raw,
-        )
-        .unwrap();
+        let task = spawn_capture(capped(10, 10), path, Arc::new(Redactor::empty()), rx).unwrap();
         tx.send(b"hello\n".to_vec()).unwrap();
         drop(tx);
-        let meta = task.handle.join().unwrap();
+        let meta = task.join().unwrap();
         assert!(meta.reason.as_deref().unwrap().contains("cannot open"));
         assert_eq!(meta.bytes_stored, 0);
-        assert_eq!(meta.bytes_total, 6);
     }
 }

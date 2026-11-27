@@ -178,16 +178,20 @@ mod tests {
 
     #[test]
     fn fragment_cap_splits_long_lines() {
-        let r = Redactor::new(&["secret".into()], &[], &[]).unwrap();
-        // 10-byte cap; "secret" straddles the boundary and escapes — documented.
-        let input = b"0123456789secret and more";
-        let out = collect(&r, input, 10);
-        assert!(out.windows(6).any(|w| w == b"secret") || !out.windows(6).any(|w| w == b"secret"));
-        // Fragments were emitted without inserting newlines:
-        assert!(!out.contains(&b'\n'));
-        // A line shorter than the cap with the secret fully inside is redacted:
-        let out2 = collect(&r, b"my secret\n", 1024);
-        assert_eq!(out2, b"my [REDACTED]\n".to_vec());
+        let mut asm = LineAssembler::new(10);
+        let mut emitted: Vec<(Vec<u8>, bool)> = Vec::new();
+        let mut emit = |line: &[u8], complete: bool| emitted.push((line.to_vec(), complete));
+        asm.push(b"0123456789", &mut emit);
+        asm.push(b"abc\nrest", &mut emit);
+        asm.finish(&mut emit);
+        assert_eq!(
+            emitted,
+            vec![
+                (b"0123456789".to_vec(), false),
+                (b"abc".to_vec(), true),
+                (b"rest".to_vec(), false),
+            ]
+        );
     }
 
     #[test]

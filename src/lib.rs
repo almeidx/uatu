@@ -1,22 +1,25 @@
 //! Uatu: observe cron jobs without replacing cron.
 //!
-//! Library form of the `uatu` binary so unit and integration tests can reach
-//! internals. The CLI surface lives in `main.rs` / `commands`.
+//! Library form of the `uatu` binary. Public are the command entry points
+//! (`main.rs`) and the few modules the integration tests drive directly.
 
-pub mod capture;
 pub mod commands;
-pub mod config;
 pub mod db;
-pub mod events;
-pub mod identity;
 pub mod liveness;
 pub mod lock;
-pub mod oplog;
-pub mod prompt;
-pub mod reconcile;
-pub mod redact;
-pub mod report;
-pub mod state;
 pub mod util;
 
+mod capture;
+mod config;
+mod digest;
+mod events;
+mod identity;
+mod message;
+mod oplog;
+mod prompt;
+mod reconcile;
+mod redact;
+mod report;
+mod retention;
+mod state;
 mod worker;

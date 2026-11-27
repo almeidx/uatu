@@ -1,0 +1,1066 @@
+use rusqlite::{OptionalExtension, params};
+
+use super::*;
+
+/// Queue one digest membership whose cohort first comes due at `due_ms`,
+/// which production always sets to the window end.
+fn queue_digest(
+    db: &Db,
+    run_id: &str,
+    job_id: &str,
+    reporter: &str,
+    created_ms: i64,
+    due_ms: i64,
+    digest: &DeliveryDigest,
+) -> Result<i64, StateError> {
+    let bound = Bound {
+        deadline: None,
+        what: "digest queue",
+    };
+    let ids = db.insert_digest_memberships(
+        run_id,
+        job_id,
+        "digest",
+        [reporter],
+        created_ms,
+        due_ms,
+        digest,
+        &bound,
+    )?;
+    Ok(ids[0])
+}
+
+fn get_digest_cohort(db: &Db, id: i64) -> Result<Option<DigestCohortRow>, StateError> {
+    Ok(db
+        .conn
+        .query_row(
+            "SELECT * FROM digest_cohorts WHERE id=?1",
+            params![id],
+            DigestCohortRow::from_row,
+        )
+        .optional()?)
+}
+
+impl Db {
+    /// Read one delivery row back by id; also used by the retention tests.
+    pub(crate) fn get_delivery(&self, id: i64) -> Result<Option<DeliveryRow>, StateError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM deliveries WHERE id=?1",
+                params![id],
+                DeliveryRow::from_row,
+            )
+            .optional()?)
+    }
+}
+
+fn test_db() -> (tempfile::TempDir, Db) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+    (dir, db)
+}
+
+#[test]
+fn schema_version_and_wal() {
+    let (_d, db) = test_db();
+    let v: i64 = db
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+    let mode: String = db
+        .conn
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode.to_lowercase(), "wal");
+    let timeout: i64 = db
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(timeout, 5000);
+}
+
+#[test]
+fn bounded_open_times_out_without_partially_migrating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let db = Db::open(&path, None).unwrap();
+        db.conn
+                .execute_batch(
+                    r#"
+DROP INDEX idx_deliv_cohort_state;
+DROP INDEX idx_digest_cohort_due;
+DROP TABLE digest_cohorts;
+ALTER TABLE deliveries DROP COLUMN digest_cohort_id;
+CREATE INDEX idx_deliv_digest ON deliveries(state, event, reporter, digest_period, digest_start_ms, digest_end_ms, next_attempt_ms);
+PRAGMA user_version=3;
+"#,
+                )
+                .unwrap();
+    }
+
+    let blocker = Connection::open(&path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let started = std::time::Instant::now();
+    let error = match Db::open(&path, Some(std::time::Duration::from_millis(50))) {
+        Ok(_) => panic!("bounded open unexpectedly acquired the migration lock"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("deadline exceeded"),
+        "unexpected bounded-open error: {error}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    blocker.execute_batch("ROLLBACK;").unwrap();
+
+    let inspect = Connection::open(&path).unwrap();
+    let version: i64 = inspect
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 3);
+    let cohort_column: i64 = inspect
+        .query_row(
+            r#"SELECT COUNT(*) FROM pragma_table_info('deliveries')
+WHERE name='digest_cohort_id'"#,
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cohort_column, 0, "timed-out migration must roll back");
+    drop(inspect);
+
+    let db = Db::open(&path, Some(std::time::Duration::from_secs(1))).unwrap();
+    let version: i64 = db
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    let timeout: i64 = db
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(timeout, 5_000);
+}
+
+#[test]
+fn migrates_v1_delivery_rows_for_digest_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL,
+  next_attempt_ms INTEGER,
+  delivered_ms INTEGER,
+  last_error TEXT,
+  owner_pid INTEGER,
+  owner_start_ticks INTEGER,
+  owner_boot_id TEXT
+);
+INSERT INTO deliveries
+  (run_id, job_id, event, reporter, state, created_ms, next_attempt_ms)
+VALUES ('R1', 'job-a', 'failure', 'discord.main', 'queued', 10, 20);
+PRAGMA user_version = 1;
+"#,
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path, None).unwrap();
+    let v: i64 = db
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, SCHEMA_VERSION);
+
+    let mut stmt = db.conn.prepare("PRAGMA table_info(deliveries)").unwrap();
+    let columns: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(columns.contains(&"digest_period".to_string()));
+    assert!(columns.contains(&"digest_start_ms".to_string()));
+    assert!(columns.contains(&"digest_end_ms".to_string()));
+    assert!(columns.contains(&"digest_cohort_id".to_string()));
+    let queued = db.get_delivery(1).unwrap().unwrap();
+    assert_eq!(queued.run_id, "R1");
+    assert_eq!(queued.state, DeliveryState::Queued);
+    assert_eq!(queued.next_attempt_ms, Some(20));
+    assert_eq!(queued.digest_period, None);
+    assert_eq!(queued.digest_cohort_id, None);
+}
+
+#[test]
+fn migrates_v2_digest_rows_and_replaces_per_job_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL,
+  next_attempt_ms INTEGER,
+  delivered_ms INTEGER,
+  last_error TEXT,
+  owner_pid INTEGER,
+  owner_start_ticks INTEGER,
+  owner_boot_id TEXT,
+  digest_period TEXT,
+  digest_start_ms INTEGER,
+  digest_end_ms INTEGER
+);
+CREATE INDEX idx_deliv_digest ON deliveries
+  (state, event, reporter, job_id, digest_period, digest_start_ms, digest_end_ms);
+INSERT INTO deliveries
+  (run_id, job_id, event, reporter, state, attempt_count, created_ms, next_attempt_ms,
+   digest_period, digest_start_ms, digest_end_ms)
+VALUES ('R2', 'job-b', 'digest', 'smtp.main', 'queued', 2, 100, 200,
+        'monthly', 50, 300);
+INSERT INTO deliveries
+  (run_id, job_id, event, reporter, state, attempt_count, created_ms,
+   next_attempt_ms, delivered_ms, digest_period, digest_start_ms, digest_end_ms)
+VALUES ('R3', 'job-c', 'digest', 'smtp.main', 'delivered', 9, 90,
+        900, 150, 'monthly', 50, 300);
+PRAGMA user_version = 2;
+"#,
+        )
+        .unwrap();
+    }
+
+    let db = Db::open(&path, None).unwrap();
+    let version: i64 = db
+        .conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 4);
+    let queued = db.get_delivery(1).unwrap().unwrap();
+    assert_eq!(queued.run_id, "R2");
+    assert_eq!(queued.digest_period.as_deref(), Some("monthly"));
+    assert_eq!(queued.digest_start_ms, Some(50));
+    assert_eq!(queued.digest_end_ms, Some(300));
+    let cohort = get_digest_cohort(&db, queued.digest_cohort_id.unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(cohort.host, "", "minimal legacy DB has no run host");
+    assert_eq!(cohort.state, DeliveryState::Queued);
+    assert_eq!(cohort.member_count, 1);
+    assert_eq!(cohort.attempt_count, 2);
+    assert_eq!(cohort.next_attempt_ms, Some(200));
+    assert_eq!(cohort.delivered_ms, None);
+    assert_eq!(
+        db.get_delivery(2).unwrap().unwrap().state,
+        DeliveryState::Delivered
+    );
+}
+
+#[test]
+fn migrates_v3_cohorts_by_recorded_host_and_group_retry_max() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let db = Db::open(&path, None).unwrap();
+        for (id, job, host) in [
+            ("R1", "job-a", "host-a"),
+            ("R2", "job-b", "host-a"),
+            ("R3", "job-c", "host-b"),
+        ] {
+            let mut run = RunRow::fixture(id, job, RunStatus::Success, 10);
+            run.host = host.into();
+            db.insert_fixture_run(&run).unwrap();
+        }
+        for (run, job, next) in [
+            ("R1", "job-a", 100),
+            ("R2", "job-b", 300),
+            ("R3", "job-c", 200),
+        ] {
+            db.conn
+                .execute(
+                    r#"INSERT INTO deliveries (
+run_id, job_id, event, reporter, state, created_ms, next_attempt_ms,
+digest_period, digest_start_ms, digest_end_ms
+) VALUES (?1,?2,'digest','discord.main','queued',10,?3,'daily',0,1000)"#,
+                    params![run, job, next],
+                )
+                .unwrap();
+        }
+        db.conn.execute_batch(
+                r#"
+DROP INDEX idx_deliv_cohort_state;
+DROP INDEX idx_digest_cohort_due;
+DROP TABLE digest_cohorts;
+ALTER TABLE deliveries DROP COLUMN digest_cohort_id;
+CREATE INDEX idx_deliv_digest ON deliveries(state, event, reporter, digest_period, digest_start_ms, digest_end_ms, next_attempt_ms);
+PRAGMA user_version=3;
+"#,
+            ).unwrap();
+    }
+
+    let db = Db::open(&path, None).unwrap();
+    let cohorts = db.due_digest_cohorts(1_000, None, None).unwrap();
+    assert_eq!(cohorts.len(), 2, "recorded hosts form distinct cohorts");
+    let host_a = cohorts
+        .iter()
+        .find(|cohort| cohort.host == "host-a")
+        .unwrap();
+    assert_eq!(host_a.next_attempt_ms, Some(300));
+    assert_eq!(host_a.member_count, 2);
+    let host_a_members: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE digest_cohort_id=?1",
+            params![host_a.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(host_a_members, 2);
+}
+
+#[test]
+fn newer_schema_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let db = Db::open(&path, None).unwrap();
+        db.conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    match Db::open(&path, None) {
+        Err(StateError::NewerSchema(99)) => {}
+        Err(other) => panic!("expected NewerSchema, got {other:?}"),
+        Ok(_) => panic!("expected NewerSchema, got Ok"),
+    }
+}
+
+#[test]
+fn prefix_resolution() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture(
+        "01ABCDEF11111111111111111X",
+        "j",
+        RunStatus::Success,
+        10,
+    ))
+    .unwrap();
+    db.insert_fixture_run(&RunRow::fixture(
+        "01ABXYZF11111111111111111Y",
+        "j",
+        RunStatus::Success,
+        20,
+    ))
+    .unwrap();
+    assert_eq!(
+        db.resolve_run_prefix("01ABC").unwrap().unwrap(),
+        "01ABCDEF11111111111111111X"
+    );
+    assert_eq!(
+        db.resolve_run_prefix("01abc").unwrap().unwrap(),
+        "01ABCDEF11111111111111111X"
+    );
+    let cands = db.resolve_run_prefix("01AB").unwrap().unwrap_err();
+    assert_eq!(cands.len(), 2);
+    assert!(
+        db.resolve_run_prefix("9999")
+            .unwrap()
+            .unwrap_err()
+            .is_empty()
+    );
+}
+
+#[test]
+fn recovery_terminal_lookup_ordered_by_start() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "j", RunStatus::Failure, 100))
+        .unwrap();
+    db.insert_fixture_run(&RunRow::fixture("R2", "j", RunStatus::Success, 200))
+        .unwrap();
+    db.insert_fixture_run(&RunRow::fixture("R3", "j", RunStatus::Active, 300))
+        .unwrap(); // ignored: not terminal
+    db.insert_fixture_run(&RunRow::fixture("R4", "j", RunStatus::Timeout, 400))
+        .unwrap();
+    let s = db.last_terminal_status_before("j", 500, "R5").unwrap();
+    assert_eq!(s, Some(RunStatus::Timeout));
+    let s = db.last_terminal_status_before("j", 250, "RX").unwrap();
+    assert_eq!(s, Some(RunStatus::Success));
+    let s = db.last_terminal_status_before("other", 500, "RX").unwrap();
+    assert_eq!(s, None);
+}
+
+#[test]
+fn limited_due_digest_query_filters_oversized_before_limit() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("RBIG", "job-big", RunStatus::Success, 10))
+        .unwrap();
+    db.insert_fixture_run(&RunRow::fixture(
+        "RSMALL",
+        "job-small",
+        RunStatus::Success,
+        20,
+    ))
+    .unwrap();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let mut cohorts = Vec::new();
+    for (run_id, job_id, reporter, due) in [
+        ("RBIG", "job-big", "discord.big", 100),
+        ("RSMALL", "job-small", "discord.small", 200),
+    ] {
+        let delivery_id = queue_digest(&db, run_id, job_id, reporter, 10, due, &digest).unwrap();
+        cohorts.push(
+            db.get_delivery(delivery_id)
+                .unwrap()
+                .unwrap()
+                .digest_cohort_id
+                .unwrap(),
+        );
+    }
+    db.conn
+        .execute(
+            "UPDATE digest_cohorts SET member_count=2049 WHERE id=?1",
+            params![cohorts[0]],
+        )
+        .unwrap();
+
+    let exhaustive = db.due_digest_cohorts(1_000, None, None).unwrap();
+    assert_eq!(
+        exhaustive
+            .iter()
+            .map(|cohort| cohort.id)
+            .collect::<Vec<_>>(),
+        cohorts
+    );
+    let opportunistic = db.due_digest_cohorts(1_000, Some(1), Some(2_048)).unwrap();
+    assert_eq!(opportunistic.len(), 1);
+    assert_eq!(opportunistic[0].id, cohorts[1]);
+}
+
+#[test]
+fn delivery_state_machine() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "j", RunStatus::Failure, 100))
+        .unwrap();
+    let owner = crate::liveness::Liveness {
+        pid: 1,
+        start_ticks: 2,
+        boot_id: "b".into(),
+    };
+    let id = db
+        .enqueue_delivery("R1", "j", "failure", "discord.d", 100)
+        .unwrap();
+    assert!(db.claim_delivery(id, &owner).unwrap());
+    assert!(!db.claim_delivery(id, &owner).unwrap(), "already sending");
+    db.delivery_queued(id, 500, "boom").unwrap();
+    let row = db.get_delivery(id).unwrap().unwrap();
+    assert_eq!(row.state, DeliveryState::Queued);
+    assert_eq!(row.attempt_count, 1);
+    assert_eq!(row.next_attempt_ms, Some(500));
+    assert!(db.claim_delivery(id, &owner).unwrap());
+    db.delivery_delivered(id, 600).unwrap();
+    let row = db.get_delivery(id).unwrap().unwrap();
+    assert_eq!(row.state, DeliveryState::Delivered);
+    assert_eq!(row.delivered_ms, Some(600));
+}
+
+#[test]
+fn concurrent_digest_memberships_share_one_cohort_without_loss() {
+    const WRAPPERS: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    {
+        let db = Db::open(&path, None).unwrap();
+        for index in 0..WRAPPERS {
+            let run_id = format!("R{index:02}");
+            db.insert_fixture_run(&RunRow::fixture(
+                &run_id,
+                &format!("job-{index:02}"),
+                RunStatus::Success,
+                10,
+            ))
+            .unwrap();
+        }
+    }
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRAPPERS));
+    let mut handles = Vec::new();
+    for index in 0..WRAPPERS {
+        let path = path.clone();
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let db = Db::open(&path, None).unwrap();
+            barrier.wait();
+            queue_digest(
+                &db,
+                &format!("R{index:02}"),
+                &format!("job-{index:02}"),
+                "discord.main",
+                10,
+                1_000,
+                &DeliveryDigest {
+                    period: "daily".into(),
+                    start_ms: 0,
+                    end_ms: 1_000,
+                },
+            )
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap().unwrap();
+    }
+
+    let db = Db::open(&path, None).unwrap();
+    let cohorts = db.due_digest_cohorts(1_000, None, None).unwrap();
+    assert_eq!(cohorts.len(), 1);
+    assert_eq!(cohorts[0].member_count, WRAPPERS as i64);
+    let membership_rows: i64 = db
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE digest_cohort_id=?1",
+            params![cohorts[0].id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(membership_rows, WRAPPERS as i64);
+}
+
+#[test]
+fn batch_digest_insert_separates_reporters_and_preserves_tombstones() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 100))
+        .unwrap();
+    let reporters = vec!["discord.main".to_string(), "smtp.main".to_string()];
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let ids = db
+        .insert_digest_deliveries("R1", "job-a", "digest", &reporters, 100, &digest, None)
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    let first = db.get_delivery(ids[0]).unwrap().unwrap();
+    let second = db.get_delivery(ids[1]).unwrap().unwrap();
+    assert_eq!(first.reporter, reporters[0]);
+    assert_eq!(second.reporter, reporters[1]);
+    assert_ne!(first.digest_cohort_id, second.digest_cohort_id);
+    for cohort_id in [
+        first.digest_cohort_id.unwrap(),
+        second.digest_cohort_id.unwrap(),
+    ] {
+        let cohort = get_digest_cohort(&db, cohort_id).unwrap().unwrap();
+        assert_eq!(cohort.state, DeliveryState::Queued);
+        assert_eq!(cohort.host, "h");
+        assert_eq!(cohort.member_count, 1);
+    }
+
+    let owner = crate::liveness::Liveness {
+        pid: 10,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    };
+    let discord_cohort = first.digest_cohort_id.unwrap();
+    let claim = db
+        .claim_digest_cohort(discord_cohort, &owner, 1_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.digest_cohort_delivered(claim.id, &owner, 1_100).unwrap(),
+        1
+    );
+
+    db.insert_fixture_run(&RunRow::fixture("R2", "job-b", RunStatus::Failure, 200))
+        .unwrap();
+    let late_ids = db
+        .insert_digest_deliveries("R2", "job-b", "digest", &reporters, 200, &digest, None)
+        .unwrap();
+    assert_eq!(late_ids.len(), 2);
+    let suppressed = db.get_delivery(late_ids[0]).unwrap().unwrap();
+    assert_eq!(suppressed.state, DeliveryState::Expired);
+    assert!(suppressed.last_error.unwrap().contains("already delivered"));
+    assert_eq!(suppressed.digest_cohort_id, Some(discord_cohort));
+    assert_eq!(
+        get_digest_cohort(&db, discord_cohort)
+            .unwrap()
+            .unwrap()
+            .member_count,
+        1,
+        "terminal-suppressed membership is real but not accepted"
+    );
+
+    let accepted = db.get_delivery(late_ids[1]).unwrap().unwrap();
+    assert_eq!(accepted.state, DeliveryState::Queued);
+    let smtp_cohort = accepted.digest_cohort_id.unwrap();
+    assert_eq!(smtp_cohort, second.digest_cohort_id.unwrap());
+    assert_eq!(
+        get_digest_cohort(&db, smtp_cohort)
+            .unwrap()
+            .unwrap()
+            .member_count,
+        2
+    );
+}
+
+#[test]
+fn bounded_digest_batch_rolls_back_members_staged_before_deadline() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 100))
+        .unwrap();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let second_reporter_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let yielded = std::sync::Arc::clone(&second_reporter_requested);
+    let reporters = std::iter::once("discord.main").chain(std::iter::once_with(move || {
+        yielded.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        "smtp.main"
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let error = db
+        .insert_digest_memberships(
+            "R1",
+            "job-a",
+            "digest",
+            reporters,
+            100,
+            1_000,
+            &digest,
+            &Bound {
+                deadline: Some(deadline),
+                what: "digest queue",
+            },
+        )
+        .unwrap_err();
+    db.conn
+        .busy_timeout(std::time::Duration::from_millis(5_000))
+        .unwrap();
+    assert!(second_reporter_requested.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(error.to_string().contains("digest queue deadline exceeded"));
+    let memberships: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM deliveries", [], |row| row.get(0))
+        .unwrap();
+    let cohorts: i64 = db
+        .conn
+        .query_row("SELECT COUNT(*) FROM digest_cohorts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(memberships, 0);
+    assert_eq!(cohorts, 0);
+}
+
+#[test]
+fn bounded_digest_batch_leaves_normal_busy_timeout_and_preserves_result_order() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 100))
+        .unwrap();
+    db.conn
+        .busy_timeout(std::time::Duration::from_millis(1_234))
+        .unwrap();
+    let reporters = vec!["discord.main".to_string(), "smtp.main".to_string()];
+    let ids = db
+        .insert_digest_deliveries(
+            "R1",
+            "job-a",
+            "digest",
+            &reporters,
+            100,
+            &DeliveryDigest {
+                period: "daily".into(),
+                start_ms: 0,
+                end_ms: 1_000,
+            },
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+        )
+        .unwrap();
+    assert_eq!(ids.len(), reporters.len());
+    assert_eq!(
+        db.get_delivery(ids[0]).unwrap().unwrap().reporter,
+        reporters[0]
+    );
+    assert_eq!(
+        db.get_delivery(ids[1]).unwrap().unwrap().reporter,
+        reporters[1]
+    );
+    let timeout: i64 = db
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(timeout, 5_000);
+}
+
+#[test]
+fn digest_claim_and_outcomes_are_atomic_across_jobs() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 100))
+        .unwrap();
+    db.insert_fixture_run(&RunRow::fixture("R2", "job-b", RunStatus::Failure, 200))
+        .unwrap();
+    let mut other_host = RunRow::fixture("R3", "job-c", RunStatus::Timeout, 300);
+    other_host.host = "other-host".into();
+    db.insert_fixture_run(&other_host).unwrap();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let mut ids = Vec::new();
+    for (run, job, next) in [
+        ("R1", "job-a", 500),
+        ("R2", "job-b", 800),
+        ("R3", "job-c", 900),
+    ] {
+        ids.push(queue_digest(&db, run, job, "discord.main", 100, next, &digest).unwrap());
+    }
+    let owner = crate::liveness::Liveness {
+        pid: 10,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    };
+    let other_owner = crate::liveness::Liveness {
+        pid: 11,
+        start_ticks: 21,
+        boot_id: "boot-a".into(),
+    };
+
+    let cohort_id = db
+        .get_delivery(ids[0])
+        .unwrap()
+        .unwrap()
+        .digest_cohort_id
+        .unwrap();
+    assert_eq!(
+        db.get_delivery(ids[1]).unwrap().unwrap().digest_cohort_id,
+        Some(cohort_id)
+    );
+    assert_ne!(
+        db.get_delivery(ids[2]).unwrap().unwrap().digest_cohort_id,
+        Some(cohort_id),
+        "recorded host is part of cohort identity"
+    );
+    // Force the cohort gate due while one legacy member still carries a
+    // future row timestamp. Claiming must take the whole current cohort.
+    db.conn
+        .execute(
+            "UPDATE digest_cohorts SET next_attempt_ms=500 WHERE id=?1",
+            params![cohort_id],
+        )
+        .unwrap();
+    let claim = db
+        .claim_digest_cohort(cohort_id, &owner, 500)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.member_count, 2);
+    assert_eq!(
+        db.get_delivery(ids[1]).unwrap().unwrap().state,
+        DeliveryState::Sending,
+        "member-level retry time cannot split a due cohort"
+    );
+    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    assert_eq!(aggregate.total_jobs, 2);
+    assert_eq!(aggregate.total_executions, 2);
+    assert_eq!(aggregate.statuses.success, 1);
+    assert_eq!(aggregate.statuses.failure, 1);
+    assert_eq!(
+        db.digest_cohort_delivered(claim.id, &other_owner, 600)
+            .unwrap(),
+        0,
+        "a different owner cannot finalize the group"
+    );
+
+    db.insert_fixture_run(&RunRow::fixture("R4", "job-d", RunStatus::Success, 400))
+        .unwrap();
+    let late_id = queue_digest(&db, "R4", "job-d", "discord.main", 400, 500, &digest).unwrap();
+    assert_eq!(
+        db.get_delivery(late_id).unwrap().unwrap().state,
+        DeliveryState::Queued
+    );
+    assert_eq!(
+        get_digest_cohort(&db, cohort_id)
+            .unwrap()
+            .unwrap()
+            .member_count,
+        3
+    );
+    assert_eq!(
+        db.digest_cohort_queued(claim.id, &owner, 900, "temporary")
+            .unwrap(),
+        3
+    );
+    let retry = db
+        .claim_digest_cohort(cohort_id, &owner, 900)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.member_count, 3);
+    let aggregate = db.digest_summary(retry.id, &owner).unwrap();
+    assert_eq!(aggregate.total_executions, 3);
+    assert_eq!(
+        db.digest_cohort_delivered(retry.id, &owner, 1_000).unwrap(),
+        3
+    );
+
+    let other_cohort_id = db
+        .get_delivery(ids[2])
+        .unwrap()
+        .unwrap()
+        .digest_cohort_id
+        .unwrap();
+    let other_claim = db
+        .claim_digest_cohort(other_cohort_id, &owner, 900)
+        .unwrap()
+        .unwrap();
+    assert_eq!(other_claim.member_count, 1);
+    let mut other_late = RunRow::fixture("R6", "job-f", RunStatus::Success, 450);
+    other_late.host = "other-host".into();
+    db.insert_fixture_run(&other_late).unwrap();
+    let other_late_id =
+        queue_digest(&db, "R6", "job-f", "discord.main", 450, 900, &digest).unwrap();
+    assert_eq!(
+        get_digest_cohort(&db, other_cohort_id)
+            .unwrap()
+            .unwrap()
+            .member_count,
+        2
+    );
+    assert_eq!(
+        db.digest_cohort_delivered(other_claim.id, &owner, 1_000)
+            .unwrap(),
+        1
+    );
+    let other_late = db.get_delivery(other_late_id).unwrap().unwrap();
+    assert_eq!(other_late.state, DeliveryState::Expired);
+    assert!(
+        other_late
+            .last_error
+            .unwrap()
+            .contains("before late membership")
+    );
+
+    db.insert_fixture_run(&RunRow::fixture("R5", "job-e", RunStatus::Success, 500))
+        .unwrap();
+    let suppressed = queue_digest(&db, "R5", "job-e", "discord.main", 500, 500, &digest).unwrap();
+    let suppressed = db.get_delivery(suppressed).unwrap().unwrap();
+    assert_eq!(suppressed.state, DeliveryState::Expired);
+    assert!(suppressed.last_error.unwrap().contains("already delivered"));
+    assert_eq!(
+        (
+            get_digest_cohort(&db, cohort_id).unwrap().unwrap().state,
+            get_digest_cohort(&db, cohort_id)
+                .unwrap()
+                .unwrap()
+                .member_count,
+        ),
+        (DeliveryState::Delivered, 3),
+        "terminal-suppressed rows do not inflate the accepted count"
+    );
+}
+
+#[test]
+fn digest_aggregate_reads_are_exact_and_bounded() {
+    let (_d, db) = test_db();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let mut cohort_id = None;
+    for job_index in 0..70 {
+        let job = format!("job-{job_index:03}");
+        for run_index in 0..5 {
+            let run_id = format!("R{job_index:03}-{run_index:03}");
+            let status = if run_index < 3 {
+                RunStatus::Failure
+            } else {
+                RunStatus::Success
+            };
+            let start_ms = i64::from(job_index * 10 + run_index);
+            db.insert_fixture_run(&RunRow::fixture(&run_id, &job, status, start_ms))
+                .unwrap();
+            let delivery_id =
+                queue_digest(&db, &run_id, &job, "discord.main", 10, 1_000, &digest).unwrap();
+            cohort_id = db
+                .get_delivery(delivery_id)
+                .unwrap()
+                .unwrap()
+                .digest_cohort_id;
+        }
+    }
+    let owner = crate::liveness::Liveness {
+        pid: 10,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    };
+    let claim = db
+        .claim_digest_cohort(cohort_id.unwrap(), &owner, 1_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.member_count, 350);
+    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    assert_eq!(aggregate.total_jobs, 70);
+    assert_eq!(aggregate.total_executions, 350);
+    assert_eq!(aggregate.problem_executions(), 210);
+    assert_eq!(aggregate.success_executions(), 140);
+    assert_eq!(aggregate.statuses.failure, 210);
+    assert_eq!(aggregate.statuses.success, 140);
+    assert_eq!(aggregate.job_summaries.len(), DIGEST_MAX_JOB_SUMMARIES);
+    assert_eq!(aggregate.problem_details.len(), DIGEST_MAX_PROBLEM_DETAILS);
+    assert_eq!(aggregate.success_details.len(), DIGEST_MAX_SUCCESS_DETAILS);
+    assert_eq!(
+        aggregate
+            .success_details
+            .iter()
+            .map(|detail| detail.start_ms)
+            .collect::<Vec<_>>(),
+        vec![694, 693, 684],
+    );
+    let shown: std::collections::HashSet<&str> = aggregate
+        .job_summaries
+        .iter()
+        .map(|job| job.job_id.as_str())
+        .collect();
+    assert!(
+        aggregate
+            .problem_details
+            .iter()
+            .all(|detail| shown.contains(detail.job_id.as_str()))
+    );
+    assert_eq!(aggregate.success_details[0].job_id, "job-069");
+    assert!(
+        aggregate
+            .success_details
+            .iter()
+            .any(|detail| !shown.contains(detail.job_id.as_str()))
+    );
+}
+
+#[test]
+fn digest_problem_details_use_capacity_beyond_job_summary_limit() {
+    let (_d, db) = test_db();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 1_000,
+    };
+    let mut cohort_id = None;
+    for index in 0..70 {
+        let job_id = format!("job-{index:03}");
+        let run_id = format!("R{index:03}");
+        db.insert_fixture_run(&RunRow::fixture(
+            &run_id,
+            &job_id,
+            RunStatus::Failure,
+            index,
+        ))
+        .unwrap();
+        let delivery_id =
+            queue_digest(&db, &run_id, &job_id, "discord.main", 10, 1_000, &digest).unwrap();
+        cohort_id = db
+            .get_delivery(delivery_id)
+            .unwrap()
+            .unwrap()
+            .digest_cohort_id;
+    }
+    let owner = crate::liveness::Liveness {
+        pid: 10,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    };
+    let claim = db
+        .claim_digest_cohort(cohort_id.unwrap(), &owner, 1_000)
+        .unwrap()
+        .unwrap();
+    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    assert_eq!(aggregate.job_summaries.len(), DIGEST_MAX_JOB_SUMMARIES);
+    assert_eq!(aggregate.problem_details.len(), 70);
+    assert_eq!(aggregate.problem_details[0].job_id, "job-000");
+    assert_eq!(aggregate.problem_details[69].job_id, "job-069");
+}
+
+#[test]
+fn digest_orphan_requeue_is_owner_scoped_and_idempotent() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Failure, 100))
+        .unwrap();
+    let delivery_id = queue_digest(
+        &db,
+        "R1",
+        "job-a",
+        "discord.main",
+        100,
+        500,
+        &DeliveryDigest {
+            period: "daily".into(),
+            start_ms: 0,
+            end_ms: 500,
+        },
+    )
+    .unwrap();
+    let cohort_id = db
+        .get_delivery(delivery_id)
+        .unwrap()
+        .unwrap()
+        .digest_cohort_id
+        .unwrap();
+    let owner = crate::liveness::Liveness {
+        pid: 10,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    };
+    db.claim_digest_cohort(cohort_id, &owner, 500)
+        .unwrap()
+        .unwrap();
+    assert!(db.sending_deliveries().unwrap().is_empty());
+    let sending_cohorts = db.sending_digest_cohorts().unwrap();
+    assert_eq!(sending_cohorts.len(), 1);
+    let sending = &sending_cohorts[0];
+    let sending_owner = sending.owner.as_ref().unwrap();
+    assert_eq!(
+        db.digest_cohort_requeue(sending.id, sending_owner, 600)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.digest_cohort_requeue(sending.id, sending_owner, 600)
+            .unwrap(),
+        0,
+        "reconcile may encounter several stale member snapshots"
+    );
+    let cohort = get_digest_cohort(&db, cohort_id).unwrap().unwrap();
+    assert_eq!(cohort.state, DeliveryState::Queued);
+    assert_eq!(cohort.next_attempt_ms, Some(600));
+
+    let claim = db
+        .claim_digest_cohort(cohort_id, &owner, 600)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.digest_cohort_expired(claim.id, &owner, "permanent")
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        get_digest_cohort(&db, cohort_id).unwrap().unwrap().state,
+        DeliveryState::Expired
+    );
+}

@@ -135,9 +135,20 @@ impl TestEnv {
         )
     }
 
-    /// Open the test sandbox's database directly via the uatu library.
+    /// Open the test sandbox's database through the uatu library, for typed
+    /// `Db` methods.
     pub fn db(&self) -> uatu::db::Db {
-        uatu::db::Db::open(&self.state_dir().join("uatu.db")).expect("open test db")
+        uatu::db::Db::open(&self.state_dir().join("uatu.db"), None).expect("open test db")
+    }
+
+    /// Raw SQLite connection to the state database: the way to assert on or
+    /// doctor the on-disk state, a stable contract (forward-only migrations).
+    pub fn sql(&self) -> rusqlite::Connection {
+        let conn =
+            rusqlite::Connection::open(self.state_dir().join("uatu.db")).expect("open test db");
+        conn.busy_timeout(Duration::from_secs(5))
+            .expect("set busy timeout");
+        conn
     }
 
     pub fn history_json(&self) -> serde_json::Value {
@@ -158,10 +169,9 @@ impl TestEnv {
     }
 }
 
-/// Insert a fake run row (for stale/reconcile tests).
 #[allow(clippy::too_many_arguments)]
 pub fn insert_run_row(
-    db: &uatu::db::Db,
+    env: &TestEnv,
     run_id: &str,
     job_id: &str,
     status: &str,
@@ -170,44 +180,37 @@ pub fn insert_run_row(
     wrapper_start_ticks: i64,
     boot_id: &str,
 ) {
-    let row = uatu::db::RunRow {
-        run_id: run_id.into(),
-        job_id: job_id.into(),
-        job_id_inferred: false,
-        inferred_basename: None,
-        mode: "direct".into(),
-        argv_json: Some("[\"fake\"]".into()),
-        shell_cmd: None,
-        cwd: None,
-        env_names_json: None,
-        host: "test-host".into(),
-        schedule_label: None,
-        status: status.into(),
-        start_ms,
-        end_ms: None,
-        end_is_detection: false,
-        exit_code: None,
-        signal_no: None,
-        timeout_fired: false,
-        interrupted_by: None,
-        start_error: None,
-        wrapper_pid,
-        wrapper_start_ticks,
-        boot_id: boot_id.into(),
-        child_pid: Some(4242),
-        expected_duration_ms: None,
-        long_run_fired: false,
-        detached_children: false,
-        stdout: uatu::db::CaptureMeta::default(),
-        stderr: uatu::db::CaptureMeta::default(),
-        output_pruned_ms: None,
-    };
-    db.insert_run(&row).expect("insert fake run");
+    let status = uatu::db::RunStatus::parse(status).expect("known run status");
+    env.db()
+        .insert_run(&uatu::db::RunStart {
+            run_id,
+            job_id,
+            job_id_inferred: false,
+            inferred_basename: None,
+            mode: "direct",
+            argv_json: Some("[\"fake\"]"),
+            shell_cmd: None,
+            cwd: None,
+            env_names_json: None,
+            host: "test-host",
+            schedule_label: None,
+            start_ms,
+            wrapper: &uatu::liveness::Liveness {
+                pid: wrapper_pid as i32,
+                start_ticks: wrapper_start_ticks as u64,
+                boot_id: boot_id.into(),
+            },
+            expected_duration_ms: None,
+        })
+        .expect("insert fake run");
+    // `insert_run` only records starts; any other state is doctored in.
+    env.sql()
+        .execute(
+            "UPDATE runs SET status=?2, child_pid=4242 WHERE run_id=?1",
+            rusqlite::params![run_id, status],
+        )
+        .expect("doctor fake run");
 }
-
-// ---------------------------------------------------------------------------
-// Fake Discord webhook server
-// ---------------------------------------------------------------------------
 
 #[derive(Clone)]
 pub enum Behavior {
@@ -277,7 +280,6 @@ fn handle_http(
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut content_length = 0usize;
     let mut line = String::new();
-    // request line + headers
     loop {
         line.clear();
         if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -320,10 +322,6 @@ fn handle_http(
     };
     let _ = stream.write_all(response.as_bytes());
 }
-
-// ---------------------------------------------------------------------------
-// Fake SMTP server
-// ---------------------------------------------------------------------------
 
 pub struct FakeSmtp {
     pub addr: SocketAddr,
@@ -430,11 +428,6 @@ fn handle_smtp(mut stream: TcpStream, messages: Arc<Mutex<Vec<String>>>) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Misc
-// ---------------------------------------------------------------------------
-
-/// Spawn a uatu run that lingers (for status/interrupt tests).
 pub fn spawn_sleeper(env: &TestEnv, secs: &str, extra: &[&str]) -> std::process::Child {
     let mut c = env.cmd(&["run"]);
     c.args(extra);

@@ -91,7 +91,6 @@ fn interruption_forwards_term_records_and_enqueues_only() {
     env.write_config(&discord_config(&server.url(), r#"["success", "failure"]"#));
 
     let mut child = common::spawn_sleeper(&env, "10", &["--name", "interruptee"]);
-    // Give the wrapper time to start its child.
     assert!(common::wait_until(Duration::from_secs(3), || {
         let (_, out, _) = env.run_code(&["status", "--json"]);
         out.contains("interruptee")
@@ -112,9 +111,8 @@ fn interruption_forwards_term_records_and_enqueues_only() {
 
     // Events were enqueued, not sent (SPEC §3 interruption).
     assert_eq!(server.hit_count(), 0, "no synchronous sends while dying");
-    let db = env.db();
-    let n: i64 = db
-        .conn
+    let sql = env.sql();
+    let n: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE state='queued' AND event='failure'",
             [],
@@ -123,7 +121,6 @@ fn interruption_forwards_term_records_and_enqueues_only() {
         .unwrap();
     assert_eq!(n, 1, "failure event queued for flush");
 
-    // flush delivers it later.
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 1);
 }
@@ -225,7 +222,6 @@ regex = ['''password=[^ ]+''']
         .unwrap();
     // Raw passthrough is NOT redacted (SPEC §9).
     assert_eq!(out.stdout, b"token hunter2 password=abc\n");
-    // Captured file is redacted.
     let run = env.latest_run();
     let content = std::fs::read_to_string(run["stdout"]["path"].as_str().unwrap()).unwrap();
     assert_eq!(content, "token [REDACTED] [REDACTED]\n");
@@ -259,9 +255,8 @@ regex = ["[unclosed"]
     );
     assert_eq!(run["stdout"]["bytes_stored"], 0, "no capture persisted");
     assert_eq!(server.hit_count(), 0, "reporters disabled");
-    let db = env.db();
-    let n: i64 = db
-        .conn
+    let sql = env.sql();
+    let n: i64 = sql
         .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0, "nothing queued either");
@@ -332,10 +327,9 @@ fn newer_db_schema_degrades_safely() {
     let env = TestEnv::new();
     env.run_ok(&["run", "--", "true"]);
     {
-        let db = env.db();
-        db.conn.pragma_update(None, "user_version", 99).unwrap();
+        let sql = env.sql();
+        sql.pragma_update(None, "user_version", 99).unwrap();
     }
-    // run: passthrough degradation, child still runs with its exit code.
     let (code, out, err) = env.run_code(&["run", "--", "sh", "-c", "echo alive; exit 5"]);
     assert_eq!(code, 5);
     assert!(out.contains("alive"));
@@ -358,10 +352,9 @@ fn stale_detection_pid_reuse_and_reboot() {
     let me = uatu::liveness::current();
     let now = uatu::util::now_ms();
     {
-        let db = env.db();
         // R1: nonexistent pid.
         common::insert_run_row(
-            &db,
+            &env,
             "STALE0PID11111111111111111",
             "dead-pid",
             "active",
@@ -372,7 +365,7 @@ fn stale_detection_pid_reuse_and_reboot() {
         );
         // R2: pid reuse — OUR live pid but wrong start ticks.
         common::insert_run_row(
-            &db,
+            &env,
             "STALE0TICKS111111111111111",
             "pid-reuse",
             "active",
@@ -383,7 +376,7 @@ fn stale_detection_pid_reuse_and_reboot() {
         );
         // R3: boot id mismatch (reboot) — our pid+ticks, stale boot.
         common::insert_run_row(
-            &db,
+            &env,
             "STALE0BOOT1111111111111111",
             "rebooted",
             "active",
@@ -394,7 +387,7 @@ fn stale_detection_pid_reuse_and_reboot() {
         );
         // R4: genuinely alive (this test process's identity).
         common::insert_run_row(
-            &db,
+            &env,
             "ALIVE000001111111111111111",
             "alive-job",
             "active",
@@ -415,6 +408,7 @@ fn stale_detection_pid_reuse_and_reboot() {
     assert_eq!(server.hit_count(), 0, "inspection commands never deliver");
 
     let db = env.db();
+    let sql = env.sql();
     for (run, expect) in [
         ("STALE0PID11111111111111111", "stale"),
         ("STALE0TICKS111111111111111", "stale"),
@@ -422,11 +416,9 @@ fn stale_detection_pid_reuse_and_reboot() {
         ("ALIVE000001111111111111111", "active"),
     ] {
         let status = db.get_run(run).unwrap().unwrap().status;
-        assert_eq!(status, expect, "{run}");
+        assert_eq!(status.as_str(), expect, "{run}");
     }
-    // Stale events enqueued (3 dead wrappers), end timestamp = detection time.
-    let queued: i64 = db
-        .conn
+    let queued: i64 = sql
         .query_row(
             "SELECT COUNT(*) FROM deliveries WHERE event='stale' AND state='queued'",
             [],
@@ -437,7 +429,6 @@ fn stale_detection_pid_reuse_and_reboot() {
     let stale = db.get_run("STALE0PID11111111111111111").unwrap().unwrap();
     assert!(stale.end_is_detection);
 
-    // flush delivers the stale alerts.
     env.run_ok(&["flush"]);
     assert_eq!(server.hit_count(), 3);
     let embed = server.embed(0);
@@ -471,7 +462,6 @@ fn long_run_alert_fires_once_mid_run() {
     let run = env.latest_run();
     assert_eq!(run["long_run_fired"], true);
     assert_eq!(run["status"], "success");
-    // Exactly one long_run delivery; the run completed afterwards normally.
     assert!(
         common::wait_until(Duration::from_secs(2), || server.hit_count() >= 1),
         "long_run alert delivered"
@@ -488,7 +478,7 @@ fn long_run_alert_fires_once_mid_run() {
         .deliveries_for_run(run["run_id"].as_str().unwrap())
         .unwrap()[0];
     assert_eq!(row.event, "long_run");
-    assert_eq!(row.state, "delivered");
+    assert_eq!(row.state, uatu::db::DeliveryState::Delivered);
     let delivered = row.delivered_ms.unwrap();
     assert!(
         delivered - row.created_ms < 700,
@@ -574,9 +564,8 @@ fn concurrent_wrappers_on_fresh_state_all_succeed() {
     let runs = env.history_json();
     assert_eq!(runs.as_array().unwrap().len(), 10, "all 10 runs recorded");
     // WAL + busy_timeout actually in effect (SPEC §7 storage tests).
-    let db = env.db();
-    let mode: String = db
-        .conn
+    let sql = env.sql();
+    let mode: String = sql
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .unwrap();
     assert_eq!(mode.to_lowercase(), "wal");

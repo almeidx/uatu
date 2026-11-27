@@ -19,8 +19,7 @@ impl Paths {
     }
 }
 
-/// Create the state directory tree with restrictive modes. Errors here put
-/// `run` into passthrough mode (SPEC §10).
+/// Errors here put `run` into passthrough mode (SPEC §10).
 pub fn prepare(state_dir: &Path) -> std::io::Result<Paths> {
     mkdir_0700_all(state_dir)?;
     let output = state_dir.join("output");

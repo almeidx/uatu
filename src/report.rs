@@ -1,22 +1,23 @@
 //! Delivery (SPEC §8): bounded synchronous sends over reqwest (Discord
 //! webhooks) and lettre (SMTP), retry backoff with jitter, Retry-After
-//! handling, 7-day expiry, and the shared immediate-row / digest-group
+//! handling, 7-day expiry, and the shared immediate-row / digest-cohort
 //! delivery driver used by `run` (own events + opportunistic flush) and
 //! `flush`.
 
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
-use crate::config::{self, Config, DigestPeriod, SmtpCfg, SmtpTls};
-use crate::db::{Db, DeliveryDigest, DeliveryRow, DigestAggregate, DigestClaim, StateError};
-use crate::events::{self, Event, MsgCtx, ReporterRef};
+use crate::config::{Config, SmtpCfg, SmtpTls};
+use crate::db::{DELIVERY_RETRY_MAX_AGE_MS, Db, DeliveryRow, DigestCohortRow, StateError};
+use crate::digest::DigestMsgCtx;
+use crate::events::Event;
 use crate::liveness::Liveness;
+use crate::message::{MsgCtx, Notification, Rendered};
 use crate::oplog::OpLog;
 use crate::redact::Redactor;
-use crate::util::now_ms;
+use crate::util::{duration_ms_i64, now_ms, rfc3339};
 
 /// Per-reporter attempt budget (connect + send): 10 seconds.
 pub fn per_reporter_budget() -> Duration {
@@ -37,92 +38,25 @@ fn env_ms(name: &str) -> Option<Duration> {
         .map(Duration::from_millis)
 }
 
-/// Queued deliveries older than this are marked `expired` (SPEC §8).
-pub use crate::db::DELIVERY_RETRY_MAX_AGE_MS as RETRY_MAX_AGE_MS;
+fn attempt_budget(deadline: Option<Instant>) -> Duration {
+    match deadline {
+        Some(d) => per_reporter_budget().min(d.saturating_duration_since(Instant::now())),
+        None => per_reporter_budget(),
+    }
+}
 
 /// A delivery counts as "delayed" when retried or sent well after the event.
-pub const DELAYED_THRESHOLD_MS: i64 = 90_000;
+const DELAYED_THRESHOLD_MS: i64 = 90_000;
 
-/// Keep aggregate SQL work bounded in the child-exit path. Explicit `flush`
-/// has no cohort-size limit and is the recommended queue drain.
+/// Bounds for a flush with a deadline (the child-exit path): how many due
+/// rows it materializes, and the largest cohort it aggregates. Explicit
+/// `flush` has neither limit and is the recommended queue drain.
+const OPPORTUNISTIC_SCAN_LIMIT: usize = 256;
 const OPPORTUNISTIC_DIGEST_MAX_MEMBERS: i64 = 2_048;
-
-/// Queue this terminal run for a later aggregate digest. Rows remain per run
-/// and reporter so inspection and retry state stay explainable; delivery
-/// groups them by reporter, cadence, and UTC window across jobs. The digest is
-/// independent of the job-effective alert events; reporter-level filters may
-/// opt out by omitting `digest`.
-pub fn queue_digest_for_run(
-    db: &Db,
-    cfg: &Config,
-    run_id: &str,
-    job_id: &str,
-    event_ms: i64,
-) -> Result<(), crate::db::StateError> {
-    queue_digest_for_run_inner(db, cfg, run_id, job_id, event_ms, None)
-}
-
-/// Child-path variant of [`queue_digest_for_run`] that rolls the whole
-/// all-reporter batch back if it cannot commit before `deadline`.
-pub fn queue_digest_for_run_bounded(
-    db: &Db,
-    cfg: &Config,
-    run_id: &str,
-    job_id: &str,
-    event_ms: i64,
-    deadline: Instant,
-) -> Result<(), crate::db::StateError> {
-    queue_digest_for_run_inner(db, cfg, run_id, job_id, event_ms, Some(deadline))
-}
-
-fn queue_digest_for_run_inner(
-    db: &Db,
-    cfg: &Config,
-    run_id: &str,
-    job_id: &str,
-    event_ms: i64,
-    deadline: Option<Instant>,
-) -> Result<(), crate::db::StateError> {
-    let period = config::digest_period(cfg, job_id);
-    if period == DigestPeriod::Off {
-        return Ok(());
-    }
-    let Some((start_ms, end_ms)) = period.window_for(event_ms) else {
-        return Ok(());
-    };
-    let digest = DeliveryDigest {
-        period: period.as_str().to_string(),
-        start_ms,
-        end_ms,
-    };
-    let reporters = events::reporters_for_digest(cfg, job_id);
-    match deadline {
-        Some(deadline) => db.insert_digest_deliveries_bounded(
-            run_id,
-            job_id,
-            Event::Digest.as_str(),
-            &reporters,
-            event_ms,
-            Some(end_ms),
-            &digest,
-            deadline,
-        )?,
-        None => db.insert_digest_deliveries(
-            run_id,
-            job_id,
-            Event::Digest.as_str(),
-            &reporters,
-            event_ms,
-            Some(end_ms),
-            &digest,
-        )?,
-    };
-    Ok(())
-}
 
 /// Backoff schedule: 1m, 5m, 25m, 2h, then every 6h (SPEC §8).
 /// `attempts_failed` is the total failures so far (≥1).
-pub fn backoff_base(attempts_failed: i64) -> Duration {
+fn backoff_base(attempts_failed: i64) -> Duration {
     match attempts_failed {
         i64::MIN..=1 => Duration::from_mins(1),
         2 => Duration::from_mins(5),
@@ -140,7 +74,7 @@ const MAX_RETRY_AFTER_SECS: f64 = 86_400.0;
 
 /// Total parse of a Retry-After header value: seconds (possibly fractional)
 /// → bounded Duration. Anything non-finite, negative, or unparseable → None.
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
+fn parse_retry_after(value: &str) -> Option<Duration> {
     let secs: f64 = value.trim().parse().ok()?;
     if !secs.is_finite() || secs < 0.0 {
         return None;
@@ -150,7 +84,7 @@ pub fn parse_retry_after(value: &str) -> Option<Duration> {
 
 /// Apply ±20% jitter, then honor Retry-After when it exceeds the scheduled
 /// backoff (SPEC §8, Discord rate limits).
-pub fn next_attempt_delay(attempts_failed: i64, retry_after: Option<Duration>) -> Duration {
+fn next_attempt_delay(attempts_failed: i64, retry_after: Option<Duration>) -> Duration {
     use rand::RngExt;
     let base = backoff_base(attempts_failed);
     let jitter = rand::rng().random_range(0.8..=1.2);
@@ -161,12 +95,27 @@ pub fn next_attempt_delay(attempts_failed: i64, retry_after: Option<Duration>) -
     }
 }
 
+/// When to retry something that has now failed `prior_attempts + 1` times.
+fn next_attempt_ms(prior_attempts: i64, retry_after: Option<Duration>) -> i64 {
+    let delay = next_attempt_delay(prior_attempts + 1, retry_after);
+    now_ms().saturating_add(duration_ms_i64(delay))
+}
+
 pub enum SendOutcome {
     Delivered,
     Failed {
         error: String,
         retry_after: Option<Duration>,
     },
+}
+
+impl SendOutcome {
+    fn failed(error: String) -> SendOutcome {
+        SendOutcome::Failed {
+            error,
+            retry_after: None,
+        }
+    }
 }
 
 pub struct Sender {
@@ -187,7 +136,22 @@ impl Sender {
         Ok(Sender { rt, client })
     }
 
-    pub fn send_discord(
+    /// One synchronous attempt, finished or abandoned within `budget`.
+    pub fn send(&self, rendered: &Rendered<'_>, budget: Duration) -> SendOutcome {
+        match rendered {
+            Rendered::Discord {
+                webhook_url,
+                payload,
+            } => self.send_discord(webhook_url, payload, budget),
+            Rendered::Email {
+                smtp,
+                subject,
+                body,
+            } => self.send_smtp(smtp, subject, body, budget),
+        }
+    }
+
+    fn send_discord(
         &self,
         webhook_url: &str,
         payload: &serde_json::Value,
@@ -217,55 +181,43 @@ impl Sender {
                             retry_after,
                         }
                     } else {
-                        SendOutcome::Failed {
-                            error: format!("discord webhook returned HTTP {status}"),
-                            retry_after: None,
-                        }
+                        SendOutcome::failed(format!("discord webhook returned HTTP {status}"))
                     }
                 }
-                Err(e) => SendOutcome::Failed {
-                    error: format!("discord webhook request failed: {}", e.without_url()),
-                    retry_after: None,
-                },
+                Err(e) => SendOutcome::failed(format!(
+                    "discord webhook request failed: {}",
+                    e.without_url()
+                )),
             }
         };
         self.rt.block_on(async {
             match tokio::time::timeout(budget + Duration::from_secs(1), fut).await {
                 Ok(outcome) => outcome,
-                Err(_) => SendOutcome::Failed {
-                    error: format!("discord send exceeded {}s budget", budget.as_secs_f64()),
-                    retry_after: None,
-                },
+                Err(_) => SendOutcome::failed(format!(
+                    "discord send exceeded {}s budget",
+                    budget.as_secs_f64()
+                )),
             }
         })
     }
 
-    pub fn send_smtp(
-        &self,
-        cfg: &SmtpCfg,
-        subject: &str,
-        body: &str,
-        budget: Duration,
-    ) -> SendOutcome {
+    fn send_smtp(&self, cfg: &SmtpCfg, subject: &str, body: &str, budget: Duration) -> SendOutcome {
         let result = self.rt.block_on(async {
             tokio::time::timeout(budget, send_smtp_inner(cfg, subject, body)).await
         });
         match result {
             Ok(Ok(())) => SendOutcome::Delivered,
-            Ok(Err(e)) => SendOutcome::Failed {
-                error: e,
-                retry_after: None,
-            },
-            Err(_) => SendOutcome::Failed {
-                error: format!("smtp send exceeded {}s budget", budget.as_secs_f64()),
-                retry_after: None,
-            },
+            Ok(Err(e)) => SendOutcome::failed(e),
+            Err(_) => SendOutcome::failed(format!(
+                "smtp send exceeded {}s budget",
+                budget.as_secs_f64()
+            )),
         }
     }
 }
 
 async fn send_smtp_inner(cfg: &SmtpCfg, subject: &str, body: &str) -> Result<(), String> {
-    let tls = cfg.tls.unwrap_or(SmtpTls::Starttls);
+    let tls = cfg.tls.unwrap_or(crate::config::DEFAULT_SMTP_TLS);
     let mut builder = match tls {
         SmtpTls::Starttls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&cfg.host)
             .map_err(|e| format!("smtp starttls setup: {e}"))?,
@@ -273,12 +225,7 @@ async fn send_smtp_inner(cfg: &SmtpCfg, subject: &str, body: &str) -> Result<(),
             .map_err(|e| format!("smtp tls setup: {e}"))?,
         SmtpTls::None => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&cfg.host),
     };
-    let default_port = match tls {
-        SmtpTls::Starttls => 587,
-        SmtpTls::Smtps => 465,
-        SmtpTls::None => 25,
-    };
-    builder = builder.port(cfg.port.unwrap_or(default_port));
+    builder = builder.port(cfg.port.unwrap_or(tls.default_port()));
     if let (Some(user), Some(pass)) = (&cfg.username, &cfg.password) {
         builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
     }
@@ -307,226 +254,124 @@ async fn send_smtp_inner(cfg: &SmtpCfg, subject: &str, body: &str) -> Result<(),
         .map_err(|e| format!("smtp send failed: {e}"))
 }
 
-/// Read the redacted tail of a captured output file for snippets.
-pub fn read_tail(path: Option<&str>, max_bytes: usize) -> String {
-    let Some(path) = path else {
-        return String::new();
-    };
-    let Ok(data) = std::fs::read(path) else {
-        return String::new();
-    };
-    let start = data.len().saturating_sub(max_bytes);
-    String::from_utf8_lossy(&data[start..]).into_owned()
-}
-
-/// Shared context for delivering rows.
 pub struct DeliverCtx<'a> {
-    pub db: &'a Db,
-    pub cfg: &'a Config,
-    pub oplog: &'a OpLog,
-    pub sender: &'a Sender,
-    pub host: String,
-    pub redactor: &'a Redactor,
+    db: &'a Db,
+    cfg: &'a Config,
+    oplog: &'a OpLog,
+    sender: &'a Sender,
+    redactor: &'a Redactor,
+    host: String,
 }
 
-const STATE_BUSY_BUDGET: Duration = Duration::from_secs(5);
-
-fn with_state_deadline<T>(
-    db: &Db,
-    deadline: Option<Instant>,
-    operation: impl FnOnce() -> Result<T, StateError>,
-) -> Result<T, StateError> {
-    let Some(deadline) = deadline else {
-        return operation();
-    };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(StateError::Busy(
-            "post-child state deadline exceeded".to_string(),
-        ));
+impl<'a> DeliverCtx<'a> {
+    pub fn new(
+        db: &'a Db,
+        cfg: &'a Config,
+        oplog: &'a OpLog,
+        sender: &'a Sender,
+        redactor: &'a Redactor,
+    ) -> Self {
+        DeliverCtx {
+            db,
+            cfg,
+            oplog,
+            sender,
+            redactor,
+            host: cfg.host_name(),
+        }
     }
-    db.conn.busy_timeout(remaining.min(STATE_BUSY_BUDGET))?;
-    let result = operation();
-    let _ = db.conn.busy_timeout(STATE_BUSY_BUDGET);
-    result
 }
 
 /// Attempt one claimed delivery row (state `sending`, owned by us) and write
-/// its final state. Never returns an error: failures queue or expire.
-pub fn deliver_row(ctx: &DeliverCtx, row: &DeliveryRow, budget: Duration) {
-    deliver_row_with_deadline(ctx, row, budget, None);
-}
-
-/// Run-path variant of [`deliver_row`] whose local state transitions cannot
-/// wait for SQLite beyond the shared post-child deadline.
-pub fn deliver_row_with_deadline(
-    ctx: &DeliverCtx,
-    row: &DeliveryRow,
-    budget: Duration,
-    deadline: Option<Instant>,
-) {
-    let now = now_ms();
+/// its final state. Never returns an error: failures queue or expire. With a
+/// `deadline` (the `run` path), the attempt is cut to the time left and the
+/// state writes cannot wait for SQLite beyond it.
+fn deliver_row(ctx: &DeliverCtx, row: &DeliveryRow, deadline: Option<Instant>) {
+    let budget = attempt_budget(deadline);
+    let run_id = ("run_id", serde_json::json!(row.run_id));
     ctx.oplog.info(
         "delivery_attempted",
         &format!("attempting {} via {}", row.event, row.reporter),
         &[
-            ("run_id", serde_json::json!(row.run_id)),
+            run_id.clone(),
             ("job_id", serde_json::json!(row.job_id)),
             ("reporter", serde_json::json!(row.reporter)),
             ("attempt", serde_json::json!(row.attempt_count + 1)),
         ],
     );
 
-    if now.saturating_sub(row.created_ms) > RETRY_MAX_AGE_MS {
-        let _ = with_state_deadline(ctx.db, deadline, || {
+    if now_ms().saturating_sub(row.created_ms) > DELIVERY_RETRY_MAX_AGE_MS {
+        let _ = ctx.db.with_deadline(deadline, || {
             ctx.db
                 .delivery_expired(row.id, "retry max age (7d) exceeded")
         });
         ctx.oplog.warn(
             "delivery_expired",
             &format!("{} via {} expired after 7d", row.event, row.reporter),
-            &[("run_id", serde_json::json!(row.run_id))],
+            &[run_id],
         );
         return;
     }
 
-    let outcome = attempt_send(ctx, row, budget);
-    match outcome {
+    match attempt_send(ctx, row, budget, deadline) {
         Ok(SendOutcome::Delivered) => {
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.delivery_delivered(row.id, now_ms())
-            });
+            let _ = ctx
+                .db
+                .with_deadline(deadline, || ctx.db.delivery_delivered(row.id, now_ms()));
             ctx.oplog.info(
                 "delivery_succeeded",
                 &format!("{} via {} delivered", row.event, row.reporter),
-                &[("run_id", serde_json::json!(row.run_id))],
+                &[run_id],
             );
         }
         Ok(SendOutcome::Failed { error, retry_after }) => {
-            let attempts = row.attempt_count + 1;
-            let delay = next_attempt_delay(attempts, retry_after);
-            let next = now_ms().saturating_add(crate::util::duration_ms_i64(delay));
+            let next = next_attempt_ms(row.attempt_count, retry_after);
             let error = ctx.redactor.redact_str(&error);
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.delivery_queued(row.id, next, &error)
-            });
+            let _ = ctx
+                .db
+                .with_deadline(deadline, || ctx.db.delivery_queued(row.id, next, &error));
             ctx.oplog.warn(
                 "delivery_failed",
                 &format!("{} via {} failed: {error}", row.event, row.reporter),
                 &[
-                    ("run_id", serde_json::json!(row.run_id)),
-                    (
-                        "next_attempt_at",
-                        serde_json::json!(crate::util::rfc3339(next)),
-                    ),
+                    run_id,
+                    ("next_attempt_at", serde_json::json!(rfc3339(next))),
                 ],
             );
         }
         Err(permanent) => {
             let permanent = ctx.redactor.redact_str(&permanent);
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.delivery_expired(row.id, &permanent)
-            });
+            let _ = ctx
+                .db
+                .with_deadline(deadline, || ctx.db.delivery_expired(row.id, &permanent));
             ctx.oplog.warn(
                 "delivery_expired",
                 &format!("{} via {}: {permanent}", row.event, row.reporter),
-                &[("run_id", serde_json::json!(row.run_id))],
+                &[run_id],
             );
         }
     }
 }
 
-fn deliver_digest_claim(
-    ctx: &DeliverCtx,
-    claim: &DigestClaim,
-    me: &Liveness,
-    deadline: Option<std::time::Instant>,
+/// Attempt rows inserted already claimed by this wrapper. Once `deadline`
+/// has passed the rest stay `sending`; reconciliation requeues them after
+/// this wrapper exits. Without a `ctx` (no `Sender` could be built) nothing
+/// can be sent, so each row goes back to `queued` with no attempt counted.
+pub fn deliver_claimed(
+    db: &Db,
+    ctx: Option<&DeliverCtx>,
+    rows: &[DeliveryRow],
+    deadline: Option<Instant>,
 ) {
-    let now = now_ms();
-    ctx.oplog.info(
-        "delivery_attempted",
-        &format!("attempting {} digest via {}", claim.period, claim.reporter),
-        &[
-            ("reporter", serde_json::json!(claim.reporter)),
-            ("attempt", serde_json::json!(claim.attempt_count + 1)),
-        ],
-    );
-
-    if now.saturating_sub(claim.end_ms) > RETRY_MAX_AGE_MS {
-        let _ = with_state_deadline(ctx.db, deadline, || {
-            ctx.db
-                .digest_group_expired(claim, me, "retry max age (7d) exceeded")
-        });
-        ctx.oplog.warn(
-            "delivery_expired",
-            &format!(
-                "{} digest via {} expired after 7d",
-                claim.event, claim.reporter
-            ),
-            &[("reporter", serde_json::json!(claim.reporter))],
-        );
-        return;
-    }
-
-    let outcome = attempt_send_digest(ctx, claim, me, deadline);
-    match outcome {
-        Ok(Some((SendOutcome::Delivered, jobs, executions))) => {
-            let delivered = now_ms();
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.digest_group_delivered(claim, me, delivered)
-            });
-            ctx.oplog.info(
-                "delivery_succeeded",
-                &format!("{} digest via {} delivered", claim.event, claim.reporter),
-                &[
-                    ("reporter", serde_json::json!(claim.reporter)),
-                    ("digest_jobs", serde_json::json!(jobs)),
-                    ("digest_count", serde_json::json!(executions)),
-                ],
-            );
+    for row in rows {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return;
         }
-        Ok(Some((SendOutcome::Failed { error, retry_after }, jobs, executions))) => {
-            let attempts = claim.attempt_count + 1;
-            let delay = next_attempt_delay(attempts, retry_after);
-            let next = now_ms().saturating_add(crate::util::duration_ms_i64(delay));
-            let error = ctx.redactor.redact_str(&error);
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.digest_group_queued(claim, me, next, &error)
-            });
-            ctx.oplog.warn(
-                "delivery_failed",
-                &format!(
-                    "{} digest via {} failed: {error}",
-                    claim.event, claim.reporter
-                ),
-                &[
-                    ("reporter", serde_json::json!(claim.reporter)),
-                    ("digest_jobs", serde_json::json!(jobs)),
-                    ("digest_count", serde_json::json!(executions)),
-                    (
-                        "next_attempt_at",
-                        serde_json::json!(crate::util::rfc3339(next)),
-                    ),
-                ],
-            );
-        }
-        Ok(None) => {
-            // Aggregate loading/rendering consumed the remaining post-child
-            // budget. Reopen the cohort without counting a network attempt.
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.digest_group_requeue(claim, me, now_ms())
-            });
-        }
-        Err(permanent) => {
-            let permanent = ctx.redactor.redact_str(&permanent);
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.digest_group_expired(claim, me, &permanent)
-            });
-            ctx.oplog.warn(
-                "delivery_expired",
-                &format!("{} digest via {}: {permanent}", claim.event, claim.reporter),
-                &[("reporter", serde_json::json!(claim.reporter))],
-            );
+        match ctx {
+            Some(ctx) => deliver_row(ctx, row, deadline),
+            None => {
+                let _ = db.with_deadline(deadline, || db.delivery_requeue(row.id, now_ms()));
+            }
         }
     }
 }
@@ -536,146 +381,137 @@ fn attempt_send(
     ctx: &DeliverCtx,
     row: &DeliveryRow,
     budget: Duration,
+    deadline: Option<Instant>,
 ) -> Result<SendOutcome, String> {
     let Some(event) = Event::parse(&row.event) else {
         return Err(format!("unknown event {:?}", row.event));
     };
-    let Some(run) = ctx.db.get_run(&row.run_id).ok().flatten() else {
-        return Err("run row no longer exists".to_string());
+    let run = match ctx
+        .db
+        .with_deadline(deadline, || ctx.db.get_run(&row.run_id))
+    {
+        Ok(Some(run)) => run,
+        Ok(None) => return Err("run row no longer exists".to_string()),
+        Err(e) => return Ok(SendOutcome::failed(format!("cannot read run: {e}"))),
     };
-    let Some(reporter) = events::lookup_reporter(ctx.cfg, &row.reporter) else {
+    let Some(reporter) = ctx.cfg.reporter(&row.reporter) else {
         return Err(format!("reporter {:?} is not configured", row.reporter));
     };
 
     let now = now_ms();
-    let delayed = if row.attempt_count > 0 || now - row.created_ms > DELAYED_THRESHOLD_MS {
-        Some((row.created_ms, now))
-    } else {
-        None
-    };
+    let delayed = (row.attempt_count > 0 || now - row.created_ms > DELAYED_THRESHOLD_MS)
+        .then_some((row.created_ms, now));
 
     // Failure notifications include capped redacted output tails (SPEC §8),
     // resolved via job-effective failure_output at delivery time.
-    let failure_output = ctx
-        .cfg
-        .jobs
-        .get(&row.job_id)
-        .and_then(|j| j.failure_output)
-        .or(ctx.cfg.notify.failure_output)
-        .unwrap_or(true);
-    let include_snippets = event == Event::Failure && failure_output;
-    let snippets = if include_snippets && run.output_pruned_ms.is_none() {
-        Some((
-            read_tail(run.stdout.path.as_deref(), 8 * 1024),
-            read_tail(run.stderr.path.as_deref(), 8 * 1024),
-        ))
-    } else {
-        None
-    };
-    let mut output_files = Vec::new();
-    if run.output_pruned_ms.is_none() {
-        for p in [&run.stdout.path, &run.stderr.path].into_iter().flatten() {
-            if Path::new(p).exists() {
-                output_files.push(p.clone());
-            }
-        }
-    }
-
-    let mctx = MsgCtx {
-        run: &run,
+    let include_tails = event == Event::Failure && ctx.cfg.failure_output(&row.job_id);
+    let rendered = Notification::Run(&MsgCtx::for_run(
+        &run,
         event,
-        host: &ctx.host,
+        &ctx.host,
         delayed,
-        snippets,
-        output_files,
-    };
-
-    Ok(match reporter {
-        ReporterRef::Discord(d) => {
-            let payload = events::discord_payload(&mctx, d.max_message_chars);
-            ctx.sender.send_discord(&d.webhook_url, &payload, budget)
-        }
-        ReporterRef::Smtp(s) => {
-            let (subject, body) = events::email_message(&mctx, s.max_message_chars);
-            ctx.sender.send_smtp(s, &subject, &body, budget)
-        }
-    })
+        include_tails,
+    ))
+    .render(reporter);
+    Ok(ctx.sender.send(&rendered, budget))
 }
 
-fn digest_status_counts(totals: crate::db::DigestStatusTotals) -> events::DigestStatusCounts {
-    events::DigestStatusCounts {
-        success: totals.success,
-        failure: totals.failure,
-        timeout: totals.timeout,
-        start_failed: totals.start_failed,
-        stale: totals.stale,
-        active: totals.active,
+fn deliver_digest_claim(
+    ctx: &DeliverCtx,
+    claim: &DigestCohortRow,
+    me: &Liveness,
+    deadline: Option<Instant>,
+) {
+    let reporter = ("reporter", serde_json::json!(claim.reporter));
+    ctx.oplog.info(
+        "delivery_attempted",
+        &format!("attempting {} digest via {}", claim.period, claim.reporter),
+        &[
+            reporter.clone(),
+            ("attempt", serde_json::json!(claim.attempt_count + 1)),
+        ],
+    );
+
+    if now_ms().saturating_sub(claim.end_ms) > DELIVERY_RETRY_MAX_AGE_MS {
+        let _ = ctx.db.with_deadline(deadline, || {
+            ctx.db
+                .digest_cohort_expired(claim.id, me, "retry max age (7d) exceeded")
+        });
+        ctx.oplog.warn(
+            "delivery_expired",
+            &format!(
+                "{} digest via {} expired after 7d",
+                claim.event, claim.reporter
+            ),
+            &[reporter],
+        );
+        return;
     }
-}
 
-fn digest_summary(aggregate: DigestAggregate) -> events::DigestSummary {
-    events::DigestSummary {
-        total_jobs: aggregate.total_jobs,
-        total_executions: aggregate.total_executions,
-        statuses: digest_status_counts(aggregate.statuses),
-        total_problem_executions: aggregate.total_problem_executions,
-        total_success_executions: aggregate.total_success_executions,
-        job_summaries: aggregate
-            .job_summaries
-            .into_iter()
-            .map(|job| events::DigestJobSummary {
-                job_id: job.job_id,
-                total_executions: job.total_executions,
-                statuses: digest_status_counts(job.statuses),
-                durations: job.durations.map(|duration| events::DigestDurationSummary {
-                    average_ms: duration.average_ms,
-                    max_ms: duration.max_ms,
-                }),
-                latest: events::DigestLatestExecution {
-                    status: job.latest.status,
-                    start_ms: job.latest.start_ms,
-                    duration_ms: job.latest.duration_ms,
-                    schedule_label: job.latest.schedule_label,
-                },
-            })
-            .collect(),
-        problem_details: aggregate
-            .problem_details
-            .into_iter()
-            .map(|detail| events::DigestExecutionDetail {
-                job_id: detail.job_id,
-                run_id: detail.run_id,
-                status: detail.status,
-                start_ms: detail.start_ms,
-                duration_ms: detail.duration_ms,
-            })
-            .collect(),
-        success_details: aggregate
-            .success_details
-            .into_iter()
-            .map(|detail| events::DigestExecutionDetail {
-                job_id: detail.job_id,
-                run_id: detail.run_id,
-                status: detail.status,
-                start_ms: detail.start_ms,
-                duration_ms: detail.duration_ms,
-            })
-            .collect(),
+    match attempt_send_digest(ctx, claim, me, deadline) {
+        Ok(Some((SendOutcome::Delivered, jobs, executions))) => {
+            let _ = ctx.db.with_deadline(deadline, || {
+                ctx.db.digest_cohort_delivered(claim.id, me, now_ms())
+            });
+            ctx.oplog.info(
+                "delivery_succeeded",
+                &format!("{} digest via {} delivered", claim.event, claim.reporter),
+                &[
+                    reporter,
+                    ("digest_jobs", serde_json::json!(jobs)),
+                    ("digest_count", serde_json::json!(executions)),
+                ],
+            );
+        }
+        Ok(Some((SendOutcome::Failed { error, retry_after }, jobs, executions))) => {
+            let next = next_attempt_ms(claim.attempt_count, retry_after);
+            let error = ctx.redactor.redact_str(&error);
+            let _ = ctx.db.with_deadline(deadline, || {
+                ctx.db.digest_cohort_queued(claim.id, me, next, &error)
+            });
+            ctx.oplog.warn(
+                "delivery_failed",
+                &format!(
+                    "{} digest via {} failed: {error}",
+                    claim.event, claim.reporter
+                ),
+                &[
+                    reporter,
+                    ("digest_jobs", serde_json::json!(jobs)),
+                    ("digest_count", serde_json::json!(executions)),
+                    ("next_attempt_at", serde_json::json!(rfc3339(next))),
+                ],
+            );
+        }
+        Ok(None) => {
+            // Aggregate loading/rendering consumed the remaining post-child
+            // budget. Reopen the cohort without counting a network attempt.
+            let _ = ctx.db.with_deadline(deadline, || {
+                ctx.db.digest_cohort_requeue(claim.id, me, now_ms())
+            });
+        }
+        Err(permanent) => {
+            let permanent = ctx.redactor.redact_str(&permanent);
+            let _ = ctx.db.with_deadline(deadline, || {
+                ctx.db.digest_cohort_expired(claim.id, me, &permanent)
+            });
+            ctx.oplog.warn(
+                "delivery_expired",
+                &format!("{} digest via {}: {permanent}", claim.event, claim.reporter),
+                &[reporter],
+            );
+        }
     }
-}
-
-fn digest_network_budget(deadline: Option<std::time::Instant>) -> Option<Duration> {
-    let budget = deadline.map_or_else(per_reporter_budget, report_budget_remaining);
-    (!budget.is_zero()).then_some(budget)
 }
 
 /// `Err` means permanently undeliverable. `Ok(None)` means aggregate
 /// preparation exhausted the post-child deadline before network I/O began.
+/// Otherwise the outcome with the job and execution totals it covered.
 fn attempt_send_digest(
     ctx: &DeliverCtx,
-    claim: &DigestClaim,
+    claim: &DigestCohortRow,
     me: &Liveness,
-    deadline: Option<std::time::Instant>,
+    deadline: Option<Instant>,
 ) -> Result<Option<(SendOutcome, u64, u64)>, String> {
     if claim.event != Event::Digest.as_str() {
         return Err(format!(
@@ -683,140 +519,104 @@ fn attempt_send_digest(
             claim.event
         ));
     }
-    let Some(reporter) = events::lookup_reporter(ctx.cfg, &claim.reporter) else {
+    let Some(reporter) = ctx.cfg.reporter(&claim.reporter) else {
         return Err(format!("reporter {:?} is not configured", claim.reporter));
     };
 
-    let aggregate =
-        match with_state_deadline(ctx.db, deadline, || ctx.db.load_digest_aggregate(claim, me)) {
-            Ok(aggregate) => aggregate,
-            Err(e) => {
-                if digest_network_budget(deadline).is_none() {
-                    return Ok(None);
-                }
-                return Ok(Some((
-                    SendOutcome::Failed {
-                        error: format!("cannot load digest aggregate: {e}"),
-                        retry_after: None,
-                    },
-                    0,
-                    0,
-                )));
-            }
-        };
-    if aggregate.total_executions == 0 {
+    let summary = match ctx
+        .db
+        .with_deadline(deadline, || ctx.db.digest_summary(claim.id, me))
+    {
+        Ok(summary) => summary,
+        Err(_) if attempt_budget(deadline).is_zero() => return Ok(None),
+        Err(e) => {
+            return Ok(Some((
+                SendOutcome::failed(format!("cannot load digest aggregate: {e}")),
+                0,
+                0,
+            )));
+        }
+    };
+    if summary.total_executions == 0 {
         return Err("digest contains no existing terminal run rows".to_string());
     }
-    let jobs = aggregate.total_jobs;
-    let executions = aggregate.total_executions;
-    let summary = digest_summary(aggregate);
 
-    let now = now_ms();
-    let delayed = if claim.attempt_count > 0 {
-        Some((claim.end_ms, now))
-    } else {
-        None
-    };
-    let dctx = events::DigestMsgCtx {
+    let rendered = Notification::Digest(&DigestMsgCtx {
         period: &claim.period,
         window_start_ms: claim.start_ms,
         window_end_ms: claim.end_ms,
         recorded_host: &claim.host,
         summary: &summary,
-        delayed,
-    };
-
-    let outcome = match reporter {
-        ReporterRef::Discord(d) => {
-            let payload = events::discord_digest_payload(&dctx, d.max_message_chars);
-            let Some(budget) = digest_network_budget(deadline) else {
-                return Ok(None);
-            };
-            ctx.sender.send_discord(&d.webhook_url, &payload, budget)
-        }
-        ReporterRef::Smtp(s) => {
-            let (subject, body) = events::digest_email_message(&dctx, s.max_message_chars);
-            let Some(budget) = digest_network_budget(deadline) else {
-                return Ok(None);
-            };
-            ctx.sender.send_smtp(s, &subject, &body, budget)
-        }
-    };
-    Ok(Some((outcome, jobs, executions)))
+        delayed: (claim.attempt_count > 0).then(|| (claim.end_ms, now_ms())),
+    })
+    .render(reporter);
+    let budget = attempt_budget(deadline);
+    if budget.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some((
+        ctx.sender.send(&rendered, budget),
+        summary.total_jobs,
+        summary.total_executions,
+    )))
 }
 
-/// Claim and deliver all due queued rows (used by `flush` and `run`'s
-/// opportunistic flush). `deadline` bounds total time (None = unbounded).
-pub fn deliver_due(ctx: &DeliverCtx, me: &Liveness, deadline: Option<std::time::Instant>) {
-    const OPPORTUNISTIC_SCAN_LIMIT: usize = 256;
-
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return;
-    }
-    // Immediate alerts retain priority over periodic summaries. A run-path
-    // flush materializes only a bounded prefix before checking its deadline;
-    // explicit `flush` remains exhaustive.
-    let due = with_state_deadline(ctx.db, deadline, || match deadline {
-        Some(_) => ctx
-            .db
-            .due_deliveries_limited(now_ms(), OPPORTUNISTIC_SCAN_LIMIT),
-        None => ctx.db.due_deliveries(now_ms()),
-    });
-    let due = match due {
-        Ok(d) => d,
-        Err(_) => return,
+/// Claim and deliver all due queued rows, immediate alerts before periodic
+/// summaries. Without a `deadline` (`flush`) the pass is exhaustive. With one
+/// (`run`'s opportunistic flush) it stops there, materializes only a bounded
+/// prefix of each queue, and leaves oversized cohorts for `flush`. `Err`
+/// means a queue could not be listed; what was listed is still worked.
+pub fn deliver_due(
+    ctx: &DeliverCtx,
+    me: &Liveness,
+    deadline: Option<Instant>,
+) -> Result<(), StateError> {
+    let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+    let (scan_limit, max_members) = match deadline {
+        Some(_) => (
+            Some(OPPORTUNISTIC_SCAN_LIMIT),
+            Some(OPPORTUNISTIC_DIGEST_MAX_MEMBERS),
+        ),
+        None => (None, None),
     };
+
+    if expired() {
+        return Ok(());
+    }
+    let due = ctx
+        .db
+        .with_deadline(deadline, || ctx.db.due_deliveries(now_ms(), scan_limit))?;
     for row in due {
-        if let Some(d) = deadline
-            && std::time::Instant::now() >= d
-        {
-            return; // remaining rows stay queued and due
+        if expired() {
+            return Ok(()); // remaining rows stay queued and due
         }
-        match with_state_deadline(ctx.db, deadline, || ctx.db.claim_delivery(row.id, me)) {
+        match ctx
+            .db
+            .with_deadline(deadline, || ctx.db.claim_delivery(row.id, me))
+        {
             Ok(true) => {}
             _ => continue, // someone else took it
         }
-        let budget = match deadline {
-            Some(d) => report_budget_remaining(d),
-            None => per_reporter_budget(),
-        };
-        if budget.is_zero() {
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.delivery_requeue(row.id, now_ms())
-            });
-            return;
+        if attempt_budget(deadline).is_zero() {
+            let _ = ctx
+                .db
+                .with_deadline(deadline, || ctx.db.delivery_requeue(row.id, now_ms()));
+            return Ok(());
         }
-        // Re-read the row to carry the claimed state forward.
-        if let Ok(Some(claimed)) =
-            with_state_deadline(ctx.db, deadline, || ctx.db.get_delivery(row.id))
-        {
-            deliver_row_with_deadline(ctx, &claimed, budget, deadline);
-        }
+        deliver_row(ctx, &row, deadline);
     }
 
-    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-        return;
+    if expired() {
+        return Ok(());
     }
-    let cohorts = with_state_deadline(ctx.db, deadline, || match deadline {
-        Some(_) => ctx.db.due_digest_cohorts_limited(
-            now_ms(),
-            OPPORTUNISTIC_SCAN_LIMIT,
-            OPPORTUNISTIC_DIGEST_MAX_MEMBERS,
-        ),
-        None => ctx.db.due_digest_cohorts(now_ms()),
-    });
-    let cohorts = match cohorts {
-        Ok(cohorts) => cohorts,
-        Err(_) => return,
-    };
+    let cohorts = ctx.db.with_deadline(deadline, || {
+        ctx.db.due_digest_cohorts(now_ms(), scan_limit, max_members)
+    })?;
     for cohort in cohorts {
-        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-            return;
+        if expired() {
+            return Ok(());
         }
-        if deadline.is_some() && cohort.member_count > OPPORTUNISTIC_DIGEST_MAX_MEMBERS {
-            continue;
-        }
-        let claim = match with_state_deadline(ctx.db, deadline, || {
+        let claim = match ctx.db.with_deadline(deadline, || {
             ctx.db.claim_digest_cohort(cohort.id, me, now_ms())
         }) {
             Ok(Some(claim)) => claim,
@@ -824,18 +624,15 @@ pub fn deliver_due(ctx: &DeliverCtx, me: &Liveness, deadline: Option<std::time::
         };
         // Close the insertion race between listing and claiming without
         // running aggregate queries for a cohort that crossed the bound.
-        if deadline.is_some() && claim.member_count > OPPORTUNISTIC_DIGEST_MAX_MEMBERS {
-            let _ = with_state_deadline(ctx.db, deadline, || {
-                ctx.db.digest_group_requeue(&claim, me, now_ms())
+        if max_members.is_some_and(|max| claim.member_count > max) {
+            let _ = ctx.db.with_deadline(deadline, || {
+                ctx.db.digest_cohort_requeue(claim.id, me, now_ms())
             });
             continue;
         }
         deliver_digest_claim(ctx, &claim, me, deadline);
     }
-}
-
-fn report_budget_remaining(deadline: std::time::Instant) -> Duration {
-    per_reporter_budget().min(deadline.saturating_duration_since(std::time::Instant::now()))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -843,24 +640,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_schedule_pinned() {
-        assert_eq!(backoff_base(1), Duration::from_secs(60));
-        assert_eq!(backoff_base(2), Duration::from_secs(300));
-        assert_eq!(backoff_base(3), Duration::from_secs(1500));
-        assert_eq!(backoff_base(4), Duration::from_secs(7200));
-        assert_eq!(backoff_base(5), Duration::from_secs(21600));
-        assert_eq!(backoff_base(50), Duration::from_secs(21600));
-    }
-
-    #[test]
-    fn jitter_within_20_percent() {
-        for attempts in 1..=6 {
-            let base = backoff_base(attempts);
+    fn backoff_follows_the_spec_schedule_within_20_percent_jitter() {
+        // SPEC §8: 1m, 5m, 25m, 2h, then every 6h.
+        for (failures, secs) in [
+            (1, 60),
+            (2, 300),
+            (3, 1500),
+            (4, 7200),
+            (5, 21600),
+            (50, 21600),
+        ] {
+            let nominal = Duration::from_secs(secs);
             for _ in 0..200 {
-                let d = next_attempt_delay(attempts, None);
+                let d = next_attempt_delay(failures, None);
                 assert!(
-                    d >= base.mul_f64(0.8) && d <= base.mul_f64(1.2),
-                    "{d:?} vs {base:?}"
+                    d >= nominal.mul_f64(0.8) && d <= nominal.mul_f64(1.2),
+                    "failure {failures}: {d:?} vs {nominal:?}"
                 );
             }
         }
@@ -868,10 +663,8 @@ mod tests {
 
     #[test]
     fn retry_after_honored_when_larger() {
-        // Retry-After larger than scheduled backoff wins.
         let big = Duration::from_secs(3600);
         assert_eq!(next_attempt_delay(1, Some(big)), big);
-        // Smaller Retry-After: the scheduled backoff stands.
         let small = Duration::from_secs(1);
         let d = next_attempt_delay(4, Some(small));
         assert!(d >= Duration::from_secs(7200).mul_f64(0.8));
@@ -879,19 +672,13 @@ mod tests {
 
     #[test]
     fn parse_retry_after_cases() {
-        // Normal integer
         assert_eq!(parse_retry_after("3600"), Some(Duration::from_secs(3600)));
-        // Fractional seconds
         assert_eq!(parse_retry_after("1.5"), Some(Duration::from_millis(1500)));
-        // Pathological: non-finite
         assert_eq!(parse_retry_after("nan"), None);
         assert_eq!(parse_retry_after("inf"), None);
-        // Negative
         assert_eq!(parse_retry_after("-5"), None);
-        // Unparseable
         assert_eq!(parse_retry_after(""), None);
         assert_eq!(parse_retry_after("soon"), None);
-        // Huge value: clamped to MAX_RETRY_AFTER_SECS (86400s)
         assert_eq!(
             parse_retry_after("1e300"),
             Some(Duration::from_secs(86_400))

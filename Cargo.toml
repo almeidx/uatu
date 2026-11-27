@@ -10,7 +10,6 @@ keywords = ["cron", "monitoring", "observability", "cli"]
 categories = ["command-line-utilities"]
 
 [dependencies]
-anyhow = "1.0.104"
 clap = { version = "4.6.9", features = ["derive"] }
 inquire = { version = "0.9.5", default-features = false, features = ["crossterm", "fuzzy"] }
 jiff = "1.0.1"
