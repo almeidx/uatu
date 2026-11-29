@@ -167,7 +167,7 @@ snake_case, absent values `null`.
 
 ## Development
 
-Rust 1.96 or newer.
+Rust 1.100 or newer.
 
 ```sh
 cargo test
