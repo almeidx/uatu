@@ -305,7 +305,6 @@ mod tests {
         assert_eq!(meta.bytes_stored, 0);
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn tail_write_failure_counts_the_whole_tail_as_omitted() {
         // /dev/full opens fine and fails every write with ENOSPC. With no head

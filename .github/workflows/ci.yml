@@ -60,22 +60,14 @@ jobs:
 
   release-target-build:
     name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
-            use_cross: true
             verify_static: true
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-latest
-            use_cross: true
-            verify_static: false
-          - target: aarch64-apple-darwin
-            os: macos-15
-            use_cross: false
             verify_static: false
     steps:
       - uses: actions/checkout@v7
@@ -92,16 +84,10 @@ jobs:
           cache-on-failure: true
 
       - name: Install cross
-        if: ${{ matrix.use_cross }}
         run: cargo install cross --locked
 
       - name: Build release binary
-        run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
+        run: cross build --release --target ${{ matrix.target }}
 
       - name: Verify static linkage
         if: ${{ matrix.verify_static }}
@@ -115,11 +101,7 @@ jobs:
           archive="uatu-${{ matrix.target }}.tar.gz"
           tar -C target/${{ matrix.target }}/release -czf "dist/$archive" uatu
           cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$archive" > "$archive.sha256"
-          else
-            shasum -a 256 "$archive" > "$archive.sha256"
-          fi
+          sha256sum "$archive" > "$archive.sha256"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

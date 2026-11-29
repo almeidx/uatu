@@ -29,7 +29,7 @@ cargo install uatu
 
 Static Linux binaries (`x86_64`, `aarch64`) with SHA-256 checksums are on
 [GitHub Releases](https://github.com/almeidx/uatu/releases). Linux is the
-supported platform; macOS builds are for development.
+only supported platform.
 
 ## Quick start
 

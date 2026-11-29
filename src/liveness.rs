@@ -2,8 +2,7 @@
 //!
 //! A recorded wrapper is alive iff the stored boot id equals the current boot
 //! id AND the pid exists AND that pid's /proc start time equals the stored
-//! one. A bare `kill(pid, 0)` is insufficient (pid reuse) and is only used as
-//! the non-Linux dev fallback.
+//! one. A bare `kill(pid, 0)` is insufficient (pid reuse) and is never used.
 
 use std::fs;
 
@@ -25,14 +24,9 @@ pub fn current() -> Liveness {
 
 impl Liveness {
     pub fn is_alive(&self) -> bool {
-        if cfg!(target_os = "linux") {
-            !self.boot_id.is_empty()
-                && self.boot_id == boot_id()
-                && proc_start_ticks(self.pid) == Some(self.start_ticks)
-        } else {
-            // macOS best-effort dev fallback only; not a supported platform.
-            unsafe { libc::kill(self.pid, 0) == 0 }
-        }
+        !self.boot_id.is_empty()
+            && self.boot_id == boot_id()
+            && proc_start_ticks(self.pid) == Some(self.start_ticks)
     }
 }
 
@@ -52,7 +46,7 @@ fn proc_start_ticks(pid: i32) -> Option<u64> {
     after.split_whitespace().nth(19)?.parse().ok()
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
