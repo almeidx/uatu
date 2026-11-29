@@ -1,4 +1,4 @@
-//! `uatu flush` (SPEC §3): reconcile stale runs, requeue orphans, retry due
+//! `uatu flush`: reconcile stale runs, requeue orphans, retry due
 //! deliveries, prune — all under the advisory flush lock.
 
 use crate::commands::{CmdResult, StateArgs};

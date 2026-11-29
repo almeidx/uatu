@@ -1,4 +1,4 @@
-//! `uatu init` (SPEC §3): write the commented starter config, or hand over to
+//! `uatu init`: write the commented starter config, or hand over to
 //! the interactive wizard.
 
 use std::path::PathBuf;
@@ -109,4 +109,29 @@ pub fn cmd_init(args: InitArgs) -> CmdResult {
     println!("wrote {}", target.display());
     println!("next: edit it, then run `uatu config validate` and `uatu notify test`");
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_config_examples_parse_clean_once_uncommented() {
+        // Commented `key = value` lines and table headers are the examples;
+        // prose comments stay comments.
+        let mut text = String::new();
+        for line in SAMPLE_CONFIG.lines() {
+            let example = line
+                .strip_prefix("# ")
+                .filter(|r| r.starts_with('[') || r.split_whitespace().nth(1) == Some("="));
+            text.push_str(example.unwrap_or(line));
+            text.push('\n');
+        }
+        let out = config::parse_document(&toml::from_str(&text).unwrap());
+        assert!(out.redaction_invalid.is_none());
+        assert_eq!(out.warnings, Vec::<String>::new());
+        assert_eq!(out.config.discord.len(), 1);
+        assert_eq!(out.config.smtp.len(), 1);
+        assert!(out.config.jobs.contains_key("nightly-backup"));
+    }
 }

@@ -1,7 +1,7 @@
-//! Stale-run reconciliation (SPEC §6) and orphaned-delivery requeue (SPEC §8).
+//! Stale-run reconciliation and orphaned-delivery requeue.
 //!
 //! Inspecting commands call this and only ENQUEUE events; delivery happens in
-//! `run` and `flush` exclusively (SPEC §3 global rules). `Err` means the
+//! `run` and `flush` exclusively. `Err` means the
 //! state could not be listed; a row that cannot be updated is skipped.
 
 use crate::config::Config;

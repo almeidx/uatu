@@ -1,4 +1,4 @@
-//! Event vocabulary and routing (SPEC §4, §8): which reporters receive which
+//! Event vocabulary and routing: which reporters receive which
 //! event for which job, and the queueing of digest memberships.
 //!
 //! Immediate-event routing is job events ∩ reporter events. Digest routing is
@@ -31,11 +31,11 @@ impl Event {
     }
 }
 
-/// What a job alerts on when neither it nor `[notify]` says (SPEC §4).
+/// What a job alerts on when neither it nor `[notify]` says.
 pub const DEFAULT_EVENTS: [Event; 2] = [Event::Success, Event::Failure];
 
-/// The known events in a config list. Unknown names are skipped (SPEC §10
-/// runtime leniency); `config validate` is what reports them.
+/// The known events in a config list. Unknown names are skipped (runtime
+/// leniency); `config validate` is what reports them.
 fn parse_events(list: &[String]) -> BTreeSet<Event> {
     list.iter().filter_map(|name| Event::parse(name)).collect()
 }
@@ -80,7 +80,7 @@ pub fn reporters_accepting(cfg: &Config, job_id: &str, event: Event) -> Vec<Stri
 }
 
 /// Delivery targets for an immediate event: the event must be in the
-/// job-effective set AND in each reporter's set (SPEC §4, §8).
+/// job-effective set AND in each reporter's set.
 pub fn reporters_for_event(cfg: &Config, job_id: &str, event: Event) -> Vec<String> {
     if !job_events(cfg, job_id).contains(&event) {
         return Vec::new();

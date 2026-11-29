@@ -1,5 +1,5 @@
 //! Integration tests: run lifecycle — timeout, interruption, capture modes,
-//! degradation, stale recovery, schema mismatch (SPEC §14).
+//! degradation, stale recovery, schema mismatch.
 
 mod common;
 
@@ -109,7 +109,7 @@ fn interruption_forwards_term_records_and_enqueues_only() {
     assert_eq!(run["status"], "failure");
     assert_eq!(run["signal"], 15);
 
-    // Events were enqueued, not sent (SPEC §3 interruption).
+    // Events were enqueued, not sent.
     assert_eq!(server.hit_count(), 0, "no synchronous sends while dying");
     let sql = env.sql();
     let n: i64 = sql
@@ -220,12 +220,12 @@ regex = ['''password=[^ ]+''']
         ])
         .output()
         .unwrap();
-    // Raw passthrough is NOT redacted (SPEC §9).
+    // Raw passthrough is NOT redacted.
     assert_eq!(out.stdout, b"token hunter2 password=abc\n");
     let run = env.latest_run();
     let content = std::fs::read_to_string(run["stdout"]["path"].as_str().unwrap()).unwrap();
     assert_eq!(content, "token [REDACTED] [REDACTED]\n");
-    // Stored argv passes the redaction pipeline too (SPEC §9).
+    // Stored argv passes the redaction pipeline too.
     let argv = serde_json::to_string(&run["argv"]).unwrap();
     assert!(!argv.contains("hunter2"), "argv redacted: {argv}");
     assert!(argv.contains("[REDACTED]"));
@@ -334,7 +334,7 @@ fn newer_db_schema_degrades_safely() {
     assert_eq!(code, 5);
     assert!(out.contains("alive"));
     assert!(err.contains("older than its database"), "{err}");
-    // Inspection commands: clear error (SPEC §7).
+    // Inspection commands: clear error.
     let (code, _, err) = env.run_code(&["history"]);
     assert_eq!(code, 1);
     assert!(err.contains("older than its database"), "{err}");
@@ -398,7 +398,7 @@ fn stale_detection_pid_reuse_and_reboot() {
         );
     }
 
-    // `status` reconciles + enqueues, but never touches the network (SPEC §3).
+    // `status` reconciles + enqueues, but never touches the network.
     let (_, out, _) = env.run_code(&["status"]);
     assert!(out.contains("STALE"), "{out}");
     assert!(
@@ -444,7 +444,7 @@ fn long_run_alert_fires_once_mid_run() {
     let server = FakeDiscord::start(vec![]);
     let env = TestEnv::new();
     // Reporter configured but long_run NOT in config events: the CLI flag
-    // --expected-duration implies the alert (SPEC §3 flag doc).
+    // --expected-duration implies the alert.
     env.write_config(&discord_config(&server.url(), r#"["failure"]"#));
     let started = Instant::now();
     let (code, _, _) = env.run_code(&[
@@ -534,7 +534,7 @@ fn capture_dir_failure_degrades_but_run_succeeds() {
 
 #[test]
 fn concurrent_wrappers_on_fresh_state_all_succeed() {
-    // SPEC §7: top-of-the-hour bursts are the normal case — including the
+    // Top-of-the-hour bursts are the normal case — including the
     // worst variant, many wrappers racing to create + migrate a fresh db.
     let env = TestEnv::new();
     let children: Vec<_> = (0..10)
@@ -563,7 +563,7 @@ fn concurrent_wrappers_on_fresh_state_all_succeed() {
     }
     let runs = env.history_json();
     assert_eq!(runs.as_array().unwrap().len(), 10, "all 10 runs recorded");
-    // WAL + busy_timeout actually in effect (SPEC §7 storage tests).
+    // WAL + busy_timeout actually in effect.
     let sql = env.sql();
     let mode: String = sql
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))

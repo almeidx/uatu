@@ -1,4 +1,4 @@
-//! `uatu` CLI (SPEC §3): the command tree. Each command declares its own
+//! `uatu` CLI: the command tree. Each command declares its own
 //! arguments next to its implementation in `uatu::commands`. Usage errors
 //! exit 2 (clap convention) before any child is started.
 

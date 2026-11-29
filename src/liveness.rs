@@ -1,4 +1,4 @@
-//! Wrapper liveness identity (SPEC §6): pid + /proc start time + boot id.
+//! Wrapper liveness identity: pid + /proc start time + boot id.
 //!
 //! A recorded wrapper is alive iff the stored boot id equals the current boot
 //! id AND the pid exists AND that pid's /proc start time equals the stored

@@ -1,4 +1,4 @@
-//! Forward-only schema migrations (SPEC §7), each inside one exclusive
+//! Forward-only schema migrations, each inside one exclusive
 //! transaction and keyed on `user_version`. Migration SQL is history: never
 //! edit a shipped step, add a new one.
 

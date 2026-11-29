@@ -1,11 +1,11 @@
-//! Output capture (SPEC §6): concurrent with raw passthrough, on its own
+//! Output capture: concurrent with raw passthrough, on its own
 //! thread per stream, fed chunks over an unbounded channel so passthrough
 //! never waits on line assembly, redaction, or disk I/O.
 //!
 //! `Keep::Capped` keeps the first `head_bytes` on disk as the run progresses
 //! plus the last `tail_bytes` in an in-memory ring written at run end, with a
 //! truncation marker recording the omitted byte count. Capture write errors
-//! degrade that stream only (SPEC §6 mid-run I/O failure).
+//! degrade that stream only (mid-run I/O failure).
 
 use std::collections::VecDeque;
 use std::fs::File;

@@ -1,4 +1,4 @@
-//! `uatu config validate` (SPEC §3): the strict reading of the config file.
+//! `uatu config validate`: the strict reading of the config file.
 //! Everything the lenient runtime load only warns about is an error here,
 //! plus the checks that need the whole config (references, reporter
 //! definitions).
@@ -43,14 +43,13 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     let mut warnings: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
 
-    // Unknown keys (typo protection) and type errors are hard errors here
-    // (SPEC §3, §10).
+    // Unknown keys (typo protection) and type errors are hard errors here.
     let parsed = config::parse_document(&doc);
     let cfg = parsed.config;
     let mut errors = parsed.warnings;
     errors.extend(parsed.redaction_invalid);
 
-    // Redaction rules must compile (unsafe config → nonzero; SPEC §3, §9).
+    // Redaction rules must compile (unsafe config → nonzero).
     if let Err(e) = cfg.redactor() {
         errors.push(e);
     }
@@ -143,7 +142,7 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
         if let Some(ev) = &j.events {
             check_routing_events(ev, &format!("jobs.{job}"), &mut errors, &mut warnings);
         }
-        // expected_duration > timeout is almost certainly a mistake (SPEC §3).
+        // expected_duration > timeout is almost certainly a mistake.
         if let (Some(exp), Some(timeout)) = (j.expected_duration, j.timeout)
             && exp.0 > timeout.0
         {
@@ -153,7 +152,7 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
                 format_duration_ms(timeout.0.as_millis() as u64),
             ));
         }
-        // Execution-affecting keys notice (SPEC §3).
+        // Execution-affecting keys notice.
         let affecting: Vec<&str> = [
             ("cwd", j.cwd.is_some()),
             ("env", !j.env.is_empty()),

@@ -50,8 +50,8 @@ use in-process fake Discord/SMTP servers).
 
 ## Conventions
 
-- Module-level `//!` docs state the module's contract and cite spec
-  sections ("SPEC §7"); keep citations accurate when changing behavior.
+- Module-level `//!` docs state the module's contract; keep them accurate
+  when changing behavior.
 - Error policy by command family: the `run` path warns to stderr and
   degrades (never fails the job); every other command returns
   `Err(message)`, which `main` prints as `uatu: error: ...` with exit 1.
@@ -70,7 +70,7 @@ use in-process fake Discord/SMTP servers).
 - Redaction applies to everything stored or sent (captured output, argv,
   oplog, notifications) — but never to the raw passthrough. Env var values
   are never stored, names only.
-- `--json` output is a stable contract: additive-only within v1.x — never
+- `--json` output is a stable contract: additive-only — never
   rename, remove, or re-type a field. Timestamps RFC 3339 UTC; durations
   integer milliseconds; enums snake_case.
 
@@ -110,10 +110,3 @@ Dependencies point down this list: `commands` → `report` → `message` /
 - `src/commands/configure.rs` — `config wizard` / `init --interactive`: the
   menu-driven wizard. Writes 0600, backs up any existing file, and reuses
   `notify test` for the optional end-of-wizard test send.
-
-## Spec
-
-The authoritative v1 spec (with a decision log) lives outside the repo at
-`~/Documents/Notes/Projects/Uatu/SPEC.md` on the maintainer's
-machine. If that path doesn't exist in your environment, treat README.md as
-the contract; do not invent requirements beyond it.

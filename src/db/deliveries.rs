@@ -1,4 +1,4 @@
-//! Immediate delivery rows (SPEC §8): one row per (run, event, reporter),
+//! Immediate delivery rows: one row per (run, event, reporter),
 //! moving `queued → sending → delivered | expired`, with `sending` owned by
 //! one wrapper. Digest memberships share this table but are driven through
 //! their cohort (see `cohorts`).
@@ -9,7 +9,7 @@ use super::{Db, StateError, owner_columns, owner_from_row};
 use crate::liveness::Liveness;
 
 crate::util::string_enum! {
-    /// States of a delivery row and of a digest cohort (SPEC §8), stored as
+    /// States of a delivery row and of a digest cohort, stored as
     /// these strings.
     pub enum DeliveryState ("delivery state") {
         Queued => "queued",

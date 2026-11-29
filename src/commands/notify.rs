@@ -1,4 +1,4 @@
-//! `uatu notify test` (SPEC §3): one synchronous send per reporter through
+//! `uatu notify test`: one synchronous send per reporter through
 //! the real delivery path, never queued for retry.
 
 use std::path::PathBuf;

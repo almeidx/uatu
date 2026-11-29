@@ -1,5 +1,5 @@
-//! `uatu history` / `show` / `status` (SPEC §3): reconcile (enqueue-only,
-//! never send), then render human or JSON output (contract in SPEC §11).
+//! `uatu history` / `show` / `status`: reconcile (enqueue-only,
+//! never send), then render human or JSON output.
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde_json::json;
@@ -66,8 +66,7 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
-/// Open state and reconcile stale runs before rendering; enqueue only
-/// (SPEC §3).
+/// Open state and reconcile stale runs before rendering; enqueue only.
 fn open_reconciled(args: &StateArgs) -> Result<Opened, String> {
     let opened = args.open()?;
     if let Err(e) = reconcile::reconcile(&opened.state.db, &opened.config, &opened.state.oplog) {
@@ -76,7 +75,7 @@ fn open_reconciled(args: &StateArgs) -> Result<Opened, String> {
     Ok(opened)
 }
 
-/// JSON encoding (SPEC §11): RFC3339 UTC timestamps, integer-ms durations,
+/// JSON encoding: RFC3339 UTC timestamps, integer-ms durations,
 /// snake_case enums, integers for byte counts, null for absent — pinned.
 fn run_json(r: &RunRow) -> serde_json::Value {
     let argv: serde_json::Value = r
@@ -171,7 +170,7 @@ fn pid_label(pid: Option<i64>) -> String {
     pid.map_or_else(|| "-".to_string(), |p| p.to_string())
 }
 
-/// Identity-fragmentation hint (SPEC §5): a basename is flagged once more
+/// Identity-fragmentation hint: a basename is flagged once more
 /// than the threshold of distinct inferred ids used it within the window.
 const FRAGMENTATION_WINDOW_DAYS: i64 = 30;
 const FRAGMENTATION_THRESHOLD: i64 = 10;
@@ -207,7 +206,7 @@ pub fn cmd_history(args: HistoryArgs) -> CmdResult {
         );
     }
 
-    // Identity-fragmentation hint (SPEC §5).
+    // Identity-fragmentation hint.
     let since_ms = now_ms() - FRAGMENTATION_WINDOW_DAYS * 86_400_000;
     for (basename, count) in db
         .fragmentation_hints(since_ms, FRAGMENTATION_THRESHOLD)

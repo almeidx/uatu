@@ -1,4 +1,4 @@
-//! Fallible worker creation (SPEC §3, §6): resource exhaustion must degrade observation,
+//! Fallible worker creation: resource exhaustion must degrade observation,
 //! never panic or replace the child process's result.
 
 use std::io;

@@ -1,4 +1,4 @@
-//! Retention (SPEC §7): `max_age` deletes run rows + output + delivery rows;
+//! Retention: `max_age` deletes run rows + output + delivery rows;
 //! `max_bytes` deletes the oldest runs' output files only, keeping metadata
 //! and stamping `output_pruned_at`. Callers hold the flush lock unless
 //! `dry_run`.

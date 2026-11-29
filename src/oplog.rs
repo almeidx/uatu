@@ -1,6 +1,6 @@
-//! Operational JSONL log (SPEC §7): structured entries, head-trim over a size
+//! Operational JSONL log: structured entries, head-trim over a size
 //! cap via rewrite-to-temp + atomic rename, content passed through redaction.
-//! Failures here never affect anything else (SPEC §6, §10).
+//! Failures here never affect anything else.
 
 use std::fs::OpenOptions;
 use std::io::Write;

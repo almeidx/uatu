@@ -1,4 +1,4 @@
-//! `uatu prune` (SPEC §3): apply retention now, or preview it with
+//! `uatu prune`: apply retention now, or preview it with
 //! `--dry-run`.
 
 use crate::commands::{CmdResult, StateArgs};
@@ -16,7 +16,7 @@ pub struct PruneArgs {
 pub fn cmd_prune(args: PruneArgs) -> CmdResult {
     let opened = args.state.open()?;
     let (cfg, state) = (&opened.config, &opened.state);
-    // Prune mutates shared state → flush lock (SPEC §3). Dry-run reads only.
+    // Prune mutates shared state → flush lock. Dry-run reads only.
     let _lock = if args.dry_run {
         None
     } else {

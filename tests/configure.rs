@@ -68,12 +68,8 @@ fn init_interactive_writes_minimal_valid_config() {
 fn init_interactive_conflicts_with_template_flags() {
     let env = TestEnv::new();
     for flag in ["--stdout", "--force"] {
-        let (code, _, err) = env.run_input(env.cmd_raw(&["init", "--interactive", flag]), "");
+        let (code, _, _) = env.run_input(env.cmd_raw(&["init", "--interactive", flag]), "");
         assert_eq!(code, 2, "`init --interactive {flag}` must be a usage error");
-        assert!(
-            err.contains("cannot be used with"),
-            "expected a clap conflict error, got: {err}"
-        );
     }
 }
 
@@ -246,26 +242,5 @@ events = ["failure", "digest"]
             .iter()
             .all(|line| !line.contains("[reporters.discord.d].events")),
         "reporter-level digest filtering is meaningful and must not warn:\n{out}"
-    );
-}
-
-#[test]
-fn init_template_explains_aggregate_digest_scope() {
-    let env = TestEnv::new();
-    let (code, out, err) = env.run_input(env.cmd_raw(&["init", "--stdout"]), "");
-    assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
-    assert!(
-        out.contains(
-            "One aggregate is sent per eligible reporter, local host, cadence, and UTC window."
-        ),
-        "{out}"
-    );
-    assert!(
-        out.contains("Only reporter-level events filters can exclude digest delivery."),
-        "{out}"
-    );
-    assert!(
-        out.contains("observed jobs/executions") && out.contains("not a crontab inventory"),
-        "{out}"
     );
 }

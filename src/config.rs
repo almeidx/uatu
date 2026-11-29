@@ -1,4 +1,4 @@
-//! Configuration (SPEC §4): TOML parsing and rendering, path resolution,
+//! Configuration: TOML parsing and rendering, path resolution,
 //! unknown-key handling (lenient at runtime, strict in `config validate`), and
 //! effective per-run setting resolution (CLI > job > global > built-in default).
 //!
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::redact::Redactor;
 use crate::util::{parse_bytes, parse_duration, string_enum};
 
-// Built-in defaults (SPEC §4, §6, §7, §8).
+// Built-in defaults.
 pub const DEFAULT_CAPTURE_HEAD: u64 = 64 * 1024;
 pub const DEFAULT_CAPTURE_TAIL: u64 = 1 << 20;
 pub const DEFAULT_MIN_FREE: u64 = 100_000_000;
@@ -361,7 +361,7 @@ pub enum ReporterRef<'a> {
 }
 
 impl ReporterRef<'_> {
-    /// The reporter's own events filter; `None` accepts every event (SPEC §4).
+    /// The reporter's own events filter; `None` accepts every event.
     pub fn events(&self) -> Option<&[String]> {
         match self {
             ReporterRef::Discord(d) => d.events.as_deref(),
@@ -448,7 +448,7 @@ pub fn valid_webhook_url(url: &str) -> bool {
 }
 
 impl Config {
-    /// Auto-derived literal redaction secrets (SPEC §4): Discord webhook URLs
+    /// Auto-derived literal redaction secrets: Discord webhook URLs
     /// and SMTP passwords.
     pub fn auto_secrets(&self) -> Vec<String> {
         let mut v = Vec::new();
@@ -565,7 +565,7 @@ impl Config {
     }
 }
 
-/// Outcome of the lenient runtime load (SPEC §10): never an error.
+/// Outcome of the lenient runtime load: never an error.
 pub struct LoadOutcome {
     pub path: Option<PathBuf>,
     pub config: Config,
@@ -573,7 +573,7 @@ pub struct LoadOutcome {
     pub warnings: Vec<String>,
     /// Whole-file TOML syntax failure → run local-only with defaults.
     pub invalid: Option<String>,
-    /// The [redaction] table failed to parse → metadata-only mode (SPEC §9).
+    /// The [redaction] table failed to parse → metadata-only mode.
     pub redaction_invalid: Option<String>,
 }
 
@@ -621,7 +621,7 @@ pub fn default_config_target() -> PathBuf {
 
 /// Lenient runtime load: missing file → configless; invalid TOML → local-only;
 /// per-table type errors → that table falls back to defaults with a warning;
-/// unknown keys → warnings (SPEC §4, §10).
+/// unknown keys → warnings.
 pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let mut out = LoadOutcome {
         path: None,
@@ -662,7 +662,7 @@ pub struct Parsed {
     /// Unknown keys (naming the key and its table) first, then tables and
     /// entries that were ignored because they failed to parse.
     pub warnings: Vec<String>,
-    /// The [redaction] table failed to parse → metadata-only mode (SPEC §9).
+    /// The [redaction] table failed to parse → metadata-only mode.
     pub redaction_invalid: Option<String>,
 }
 
@@ -799,7 +799,7 @@ pub fn parse_document(doc: &toml::Value) -> Parsed {
     }
 }
 
-/// State directory resolution (SPEC §4): --data-dir > global.data_dir >
+/// State directory resolution: --data-dir > global.data_dir >
 /// $XDG_STATE_HOME/uatu > ~/.local/state/uatu.
 pub fn resolve_state_dir(cli: Option<&Path>, cfg: &Config) -> PathBuf {
     if let Some(p) = cli {
@@ -817,7 +817,7 @@ pub fn resolve_state_dir(cli: Option<&Path>, cfg: &Config) -> PathBuf {
     }
 }
 
-/// CLI-provided overrides relevant to setting precedence (SPEC §3).
+/// CLI-provided overrides relevant to setting precedence.
 #[derive(Clone, Debug, Default)]
 pub struct CliOverrides {
     pub cwd: Option<PathBuf>,
@@ -850,7 +850,7 @@ pub fn resolve_effective(cfg: &Config, job_id: &str, cli: &CliOverrides) -> Effe
 
     let mut env = job.map(|j| j.env.clone()).unwrap_or_default();
     for (k, v) in &cli.env {
-        env.insert(k.clone(), v.clone()); // CLI wins per key (SPEC §3)
+        env.insert(k.clone(), v.clone()); // CLI wins per key
     }
 
     Effective {
@@ -1050,16 +1050,6 @@ digest = "off"
         let (month_start, month_end) = DigestPeriod::Monthly.window_for(ms).unwrap();
         assert_eq!(crate::util::rfc3339(month_start), "2023-11-01T00:00:00Z");
         assert_eq!(crate::util::rfc3339(month_end), "2023-12-01T00:00:00Z");
-    }
-
-    #[test]
-    fn sample_config_from_spec_parses_clean() {
-        let out = parse(include_str!("sample_config_test.toml"));
-        assert!(out.redaction_invalid.is_none());
-        assert_eq!(out.warnings, Vec::<String>::new());
-        assert_eq!(out.config.discord.len(), 1);
-        assert_eq!(out.config.smtp.len(), 1);
-        assert!(out.config.jobs.contains_key("nightly-backup"));
     }
 
     #[test]

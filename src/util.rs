@@ -2,7 +2,7 @@
 //! `string_enum!` vocabulary macro, duration / byte-size parsing and
 //! formatting, and timestamp helpers.
 //!
-//! Formats per SPEC §4: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
+//! Formats: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
 //! and a trailing `B` are accepted as plain bytes).
 
@@ -221,7 +221,7 @@ pub fn duration_ms_i64(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// RFC 3339 UTC rendering of stored epoch milliseconds (SPEC §11).
+/// RFC 3339 UTC rendering of stored epoch milliseconds.
 pub fn rfc3339(ms: i64) -> String {
     match Timestamp::from_millisecond(ms) {
         Ok(ts) => ts.to_string(),

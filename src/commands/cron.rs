@@ -1,4 +1,4 @@
-//! `uatu cron example` (SPEC §3): crontab lines ready to paste.
+//! `uatu cron example`: crontab lines ready to paste.
 
 use std::io::Write;
 
@@ -17,7 +17,7 @@ pub struct CronExampleArgs {
 
 pub fn cmd_cron_example(args: CronExampleArgs) -> CmdResult {
     // Always the absolute resolved binary path: cron's PATH is typically
-    // /usr/bin:/bin and a bare `uatu` silently breaks the job (SPEC §3).
+    // /usr/bin:/bin and a bare `uatu` silently breaks the job.
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.canonicalize().ok())

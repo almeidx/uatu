@@ -1,4 +1,4 @@
-//! Job identity (SPEC §5): explicit `--name` slugs or inferred
+//! Job identity: explicit `--name` slugs or inferred
 //! `<basename>-<hash>` ids, plus ULID run ids.
 
 use std::path::Path;

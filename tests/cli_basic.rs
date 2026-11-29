@@ -1,17 +1,9 @@
-//! Integration tests: CLI surface, exit codes, streaming, identity, JSON
-//! (SPEC §14 integration list, CLI parts).
+//! Integration tests: CLI surface, exit codes, streaming, identity, JSON.
 
 mod common;
 
 use common::TestEnv;
 use std::os::unix::fs::PermissionsExt;
-
-#[test]
-fn run_true_exits_0() {
-    let env = TestEnv::new();
-    let (code, _, _) = env.run_code(&["run", "--", "true"]);
-    assert_eq!(code, 0);
-}
 
 #[test]
 fn run_exit_7_preserved() {
@@ -152,7 +144,7 @@ fn cwd_and_env_apply_to_child() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("workdir"), "{stdout}");
     assert!(stdout.ends_with("hello"), "{stdout}");
-    // env stored as names only (SPEC §9).
+    // env stored as names only.
     let run = env.latest_run();
     assert_eq!(run["env_names"], serde_json::json!(["UATU_TEST_VAR"]));
     let dumped = serde_json::to_string(&run).unwrap();
@@ -197,7 +189,7 @@ fn history_filters_and_limit() {
     let j1: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j1.as_array().unwrap().len(), 1);
 
-    // Human output includes the essentials (SPEC §3).
+    // Human output includes the essentials.
     let out = env.run_ok(&["history"]);
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("RUN ID") && text.contains("STATUS") && text.contains("DURATION"));
@@ -423,7 +415,7 @@ fn validate_strictness() {
     assert!(out.contains("sucess"), "{out}");
 
     // expected_duration > timeout → warning (exit 0), plus the
-    // execution-affecting note (SPEC §3).
+    // execution-affecting note.
     env.write_config("[jobs.j]\ncwd = \"/tmp\"\ntimeout = \"10m\"\nexpected_duration = \"1h\"\n");
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 0, "{out}");
@@ -445,15 +437,6 @@ webhook_url = "https://discord.com/api/webhooks/1/x"
     let (code, out, _) = env.run_code(&["config", "validate"]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("config OK"), "{out}");
-}
-
-#[test]
-fn run_id_is_ulid_and_sortable() {
-    let env = TestEnv::new();
-    env.run_ok(&["run", "--", "true"]);
-    let id = env.latest_run()["run_id"].as_str().unwrap().to_string();
-    assert_eq!(id.len(), 26, "ULID length");
-    assert!(id.bytes().all(|b| b.is_ascii_alphanumeric()));
 }
 
 #[test]

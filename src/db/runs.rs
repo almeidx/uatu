@@ -52,7 +52,7 @@ pub struct RunRow {
     pub timeout_fired: bool,
     pub interrupted_by: Option<String>,
     pub start_error: Option<String>,
-    /// Liveness identity of the wrapper that recorded this run (SPEC §6).
+    /// Liveness identity of the wrapper that recorded this run.
     pub wrapper: Liveness,
     pub child_pid: Option<i64>,
     pub expected_duration_ms: Option<i64>,
@@ -193,7 +193,7 @@ pub struct RunStart<'a> {
     pub host: &'a str,
     pub schedule_label: Option<&'a str>,
     pub start_ms: i64,
-    /// Liveness identity of the recording wrapper (SPEC §6).
+    /// Liveness identity of the recording wrapper.
     pub wrapper: &'a Liveness,
     pub expected_duration_ms: Option<i64>,
 }
@@ -340,7 +340,7 @@ WHERE run_id=?1"#,
             .optional()?)
     }
 
-    /// Resolve a run id or unique prefix (≥4 chars) — SPEC §3 `show`.
+    /// Resolve a run id or unique prefix (≥4 chars) for `show`.
     /// `Err` carries the candidates: none, or the ambiguous matches.
     pub fn resolve_run_prefix(
         &self,
@@ -397,7 +397,7 @@ WHERE run_id=?1"#,
         Ok(rows)
     }
 
-    /// Most recent prior terminal status for recovery derivation (SPEC §8):
+    /// Most recent prior terminal status for recovery derivation:
     /// ordered by start time, terminal = not `active`.
     pub fn last_terminal_status_before(
         &self,
@@ -417,7 +417,7 @@ ORDER BY start_ms DESC, run_id DESC LIMIT 1"#,
             .optional()?)
     }
 
-    /// Identity-fragmentation hint (SPEC §5): basenames with more than
+    /// Identity-fragmentation hint: basenames with more than
     /// `threshold` distinct inferred ids among runs started at or after
     /// `since_ms`.
     pub fn fragmentation_hints(

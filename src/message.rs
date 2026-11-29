@@ -1,4 +1,4 @@
-//! Notification content (SPEC §8) and its rendering per reporter kind:
+//! Notification content and its rendering per reporter kind:
 //! Discord embeds and SMTP plain text. Per-run alerts and `notify test`
 //! messages are built here; digest bodies come from `digest`.
 
@@ -11,7 +11,7 @@ use crate::util::{ellipsize, format_duration_ms, rfc3339};
 pub enum Notification<'a> {
     Run(&'a MsgCtx<'a>),
     Digest(&'a DigestMsgCtx<'a>),
-    /// `notify test` (SPEC §3): visually distinct and carrying host + config
+    /// `notify test`: visually distinct and carrying host + config
     /// path so environments are distinguishable.
     Test {
         reporter: &'a str,
@@ -199,7 +199,7 @@ fn common_lines(ctx: &MsgCtx) -> Vec<String> {
     lines
 }
 
-/// Discord embed payload (SPEC §8). Status-colored, Discord timestamp markup,
+/// Discord embed payload. Status-colored, Discord timestamp markup,
 /// capped to `max_message_chars`.
 fn discord_payload(ctx: &MsgCtx, max_message_chars: Option<usize>) -> serde_json::Value {
     let run = ctx.run;
@@ -240,7 +240,7 @@ fn discord_payload(ctx: &MsgCtx, max_message_chars: Option<usize>) -> serde_json
     )
 }
 
-/// SMTP subject + plain-text body (SPEC §8). Subject:
+/// SMTP subject + plain-text body. Subject:
 /// `[uatu] <EVENT>: <job-id> on <host>`. Body shows UTC and host-local time.
 fn email_message(ctx: &MsgCtx, max_message_chars: Option<usize>) -> (String, String) {
     let run = ctx.run;
@@ -320,7 +320,7 @@ fn test_email_message(reporter: &str, host: &str, config_path: &str) -> (String,
     )
 }
 
-/// Host-local rendering for email bodies (SPEC §8).
+/// Host-local rendering for email bodies.
 fn local_time(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
         Ok(ts) => ts

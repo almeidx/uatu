@@ -1,4 +1,4 @@
-//! Delivery (SPEC §8): bounded synchronous sends over reqwest (Discord
+//! Delivery: bounded synchronous sends over reqwest (Discord
 //! webhooks) and lettre (SMTP), retry backoff with jitter, Retry-After
 //! handling, 7-day expiry, and the shared immediate-row / digest-cohort
 //! delivery driver used by `run` (own events + opportunistic flush) and
@@ -30,7 +30,7 @@ pub fn overall_budget() -> Duration {
 }
 
 fn env_ms(name: &str) -> Option<Duration> {
-    // Undocumented test hook; defaults are the SPEC-mandated budgets.
+    // Test hook; unset, the budgets above apply.
     std::env::var(name)
         .ok()?
         .parse()
@@ -54,7 +54,7 @@ const DELAYED_THRESHOLD_MS: i64 = 90_000;
 const OPPORTUNISTIC_SCAN_LIMIT: usize = 256;
 const OPPORTUNISTIC_DIGEST_MAX_MEMBERS: i64 = 2_048;
 
-/// Backoff schedule: 1m, 5m, 25m, 2h, then every 6h (SPEC §8).
+/// Backoff schedule: 1m, 5m, 25m, 2h, then every 6h.
 /// `attempts_failed` is the total failures so far (≥1).
 fn backoff_base(attempts_failed: i64) -> Duration {
     match attempts_failed {
@@ -83,7 +83,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 }
 
 /// Apply ±20% jitter, then honor Retry-After when it exceeds the scheduled
-/// backoff (SPEC §8, Discord rate limits).
+/// backoff (Discord rate limits).
 fn next_attempt_delay(attempts_failed: i64, retry_after: Option<Duration>) -> Duration {
     use rand::RngExt;
     let base = backoff_base(attempts_failed);
@@ -402,7 +402,7 @@ fn attempt_send(
     let delayed = (row.attempt_count > 0 || now - row.created_ms > DELAYED_THRESHOLD_MS)
         .then_some((row.created_ms, now));
 
-    // Failure notifications include capped redacted output tails (SPEC §8),
+    // Failure notifications include capped redacted output tails,
     // resolved via job-effective failure_output at delivery time.
     let include_tails = event == Event::Failure && ctx.cfg.failure_output(&row.job_id);
     let rendered = Notification::Run(&MsgCtx::for_run(
@@ -640,8 +640,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backoff_follows_the_spec_schedule_within_20_percent_jitter() {
-        // SPEC §8: 1m, 5m, 25m, 2h, then every 6h.
+    fn backoff_follows_the_schedule_within_20_percent_jitter() {
+        // 1m, 5m, 25m, 2h, then every 6h.
         for (failures, secs) in [
             (1, 60),
             (2, 300),

@@ -1,4 +1,4 @@
-//! Redaction engine (SPEC §9).
+//! Redaction engine.
 //!
 //! Rules apply per line on raw bytes (`regex::bytes`); no UTF-8 validity is
 //! assumed. Lines are assembled in a buffer capped at 1 MiB; longer
@@ -17,8 +17,8 @@ pub struct Redactor {
 
 impl Redactor {
     /// Build from configured literals, regex patterns, and auto-derived
-    /// secrets (webhook URLs, SMTP passwords — SPEC §4). Any invalid pattern
-    /// is an error: the caller must then run metadata-only (SPEC §9).
+    /// secrets (webhook URLs, SMTP passwords). Any invalid pattern
+    /// is an error: the caller must then run metadata-only.
     pub fn new(
         literals: &[String],
         patterns: &[String],

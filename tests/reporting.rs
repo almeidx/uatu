@@ -1,4 +1,4 @@
-//! Reporter tests (SPEC §14): Discord embeds, SMTP, routing, budgets, retry
+//! Reporter tests: Discord embeds, SMTP, routing, budgets, retry
 //! queue, flush lock, notify test.
 
 mod common;
@@ -216,7 +216,7 @@ fn start_failed_reports_failure_with_start_detail() {
 fn recovery_event_after_failure() {
     let server = FakeDiscord::start(vec![]);
     let env = TestEnv::new();
-    // The quiet profile: only failure + recovery (SPEC §8 README guidance).
+    // The quiet profile: only failure + recovery (README guidance).
     env.write_config(&discord_config(&server.url(), r#"["failure", "recovery"]"#));
 
     env.run_ok(&["run", "--name", "flaky", "--", "true"]);
@@ -886,7 +886,7 @@ recipients = ["ops@test.local", "oncall@test.local"]
     let msg = smtp.last_message_decoded();
     assert!(
         msg.contains("Subject: [uatu] FAILURE: nightly-backup on prod-worker-01"),
-        "SPEC subject format, got:\n{msg}"
+        "subject format, got:\n{msg}"
     );
     assert!(msg.contains("To: ops@test.local"), "{msg}");
     assert!(msg.contains("oncall@test.local"), "{msg}");
@@ -903,7 +903,7 @@ fn per_reporter_events_filter_intersection() {
     let server = FakeDiscord::start(vec![]);
     let smtp = FakeSmtp::start();
     let env = TestEnv::new();
-    // Discord gets everything, email only failures (SPEC §8 routing example).
+    // Discord gets everything, email only failures.
     env.write_config(&format!(
         r#"
 [notify]

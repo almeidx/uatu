@@ -72,7 +72,7 @@ impl State {
         Ok(State { paths, db, oplog })
     }
 
-    /// Wait for the lock that serializes flush and prune (SPEC §7). `None`
+    /// Wait for the lock that serializes flush and prune. `None`
     /// when another process held it for the whole wait.
     pub fn flush_lock(&self) -> Result<Option<FlushLock>, String> {
         lock::acquire_wait(&self.paths.lock, Duration::from_secs(10))
@@ -104,7 +104,7 @@ pub struct Opened {
 
 impl StateArgs {
     /// Load config (reporting its problems on stderr) and open state. Unlike
-    /// `run`, these commands fail when state is unavailable (SPEC §7, §10).
+    /// `run`, these commands fail when state is unavailable.
     pub fn open(&self) -> Result<Opened, String> {
         self.open_reporting(|problem| warn(problem))
     }
@@ -142,7 +142,7 @@ impl StateArgs {
 }
 
 /// Write a config file, creating its directory if needed. Config holds webhook
-/// URLs and SMTP passwords: 0700 directory, 0600 file (SPEC §7 spirit).
+/// URLs and SMTP passwords: 0700 directory, 0600 file.
 pub fn write_config_file(target: &Path, contents: &[u8]) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         state::mkdir_0700_all(parent)

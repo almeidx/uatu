@@ -1,5 +1,4 @@
-//! SQLite state (SPEC §7). WAL mode, forward-only migrations via
-//! `user_version`.
+//! SQLite state. WAL mode, forward-only migrations via `user_version`.
 //!
 //! - `runs`: run metadata, liveness identity, capture state, retention queries.
 //! - `deliveries`: immediate delivery rows and their state machine.
@@ -38,12 +37,12 @@ pub const SCHEMA_VERSION: i64 = 4;
 /// Lock wait for every state operation that is not explicitly bounded.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Queued deliveries older than this expire (SPEC §8). The same horizon stops
+/// Queued deliveries older than this expire. The same horizon stops
 /// delivery rows from protecting aged run metadata during retention.
 pub const DELIVERY_RETRY_MAX_AGE_MS: i64 = 7 * 86_400_000;
 
 crate::util::string_enum! {
-    /// Run statuses (SPEC §7), stored as these strings.
+    /// Run statuses, stored as these strings.
     pub enum RunStatus ("run status") {
         Active => "active",
         Success => "success",
@@ -78,7 +77,7 @@ sql_string_enum!(DeliveryState, "delivery state");
 
 #[derive(Debug)]
 pub enum StateError {
-    /// Database written by a newer uatu (SPEC §7 migrations): degrade safely.
+    /// Database written by a newer uatu: degrade safely.
     NewerSchema(i64),
     /// SQLITE_BUSY/LOCKED — retryable, unlike other state failures.
     Busy(String),
@@ -200,7 +199,7 @@ impl Db {
         // upgrade; when two processes race it, SQLite returns BUSY immediately
         // (deadlock avoidance) without consulting the busy handler, so the
         // lock wait alone cannot cover the top-of-the-hour burst on a fresh
-        // state dir (SPEC §7). Retry the whole open within the same budget.
+        // state dir. Retry the whole open within the same budget.
         let retry_until = deadline.unwrap_or(started + BUSY_TIMEOUT);
         let mut delay = Duration::from_millis(5);
         loop {

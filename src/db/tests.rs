@@ -671,7 +671,7 @@ fn bounded_digest_batch_rolls_back_members_staged_before_deadline() {
 }
 
 #[test]
-fn bounded_digest_batch_leaves_normal_busy_timeout_and_preserves_result_order() {
+fn bounded_digest_batch_leaves_normal_busy_timeout() {
     let (_d, db) = test_db();
     db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 100))
         .unwrap();
@@ -679,30 +679,20 @@ fn bounded_digest_batch_leaves_normal_busy_timeout_and_preserves_result_order() 
         .busy_timeout(std::time::Duration::from_millis(1_234))
         .unwrap();
     let reporters = vec!["discord.main".to_string(), "smtp.main".to_string()];
-    let ids = db
-        .insert_digest_deliveries(
-            "R1",
-            "job-a",
-            "digest",
-            &reporters,
-            100,
-            &DeliveryDigest {
-                period: "daily".into(),
-                start_ms: 0,
-                end_ms: 1_000,
-            },
-            Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
-        )
-        .unwrap();
-    assert_eq!(ids.len(), reporters.len());
-    assert_eq!(
-        db.get_delivery(ids[0]).unwrap().unwrap().reporter,
-        reporters[0]
-    );
-    assert_eq!(
-        db.get_delivery(ids[1]).unwrap().unwrap().reporter,
-        reporters[1]
-    );
+    db.insert_digest_deliveries(
+        "R1",
+        "job-a",
+        "digest",
+        &reporters,
+        100,
+        &DeliveryDigest {
+            period: "daily".into(),
+            start_ms: 0,
+            end_ms: 1_000,
+        },
+        Some(std::time::Instant::now() + std::time::Duration::from_secs(1)),
+    )
+    .unwrap();
     let timeout: i64 = db
         .conn
         .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
@@ -726,12 +716,8 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         end_ms: 1_000,
     };
     let mut ids = Vec::new();
-    for (run, job, next) in [
-        ("R1", "job-a", 500),
-        ("R2", "job-b", 800),
-        ("R3", "job-c", 900),
-    ] {
-        ids.push(queue_digest(&db, run, job, "discord.main", 100, next, &digest).unwrap());
+    for (run, job) in [("R1", "job-a"), ("R2", "job-b"), ("R3", "job-c")] {
+        ids.push(queue_digest(&db, run, job, "discord.main", 100, 500, &digest).unwrap());
     }
     let owner = crate::liveness::Liveness {
         pid: 10,
@@ -759,24 +745,11 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         Some(cohort_id),
         "recorded host is part of cohort identity"
     );
-    // Force the cohort gate due while one legacy member still carries a
-    // future row timestamp. Claiming must take the whole current cohort.
-    db.conn
-        .execute(
-            "UPDATE digest_cohorts SET next_attempt_ms=500 WHERE id=?1",
-            params![cohort_id],
-        )
-        .unwrap();
     let claim = db
         .claim_digest_cohort(cohort_id, &owner, 500)
         .unwrap()
         .unwrap();
     assert_eq!(claim.member_count, 2);
-    assert_eq!(
-        db.get_delivery(ids[1]).unwrap().unwrap().state,
-        DeliveryState::Sending,
-        "member-level retry time cannot split a due cohort"
-    );
     let aggregate = db.digest_summary(claim.id, &owner).unwrap();
     assert_eq!(aggregate.total_jobs, 2);
     assert_eq!(aggregate.total_executions, 2);

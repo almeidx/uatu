@@ -2,361 +2,177 @@
 
 Observe cron jobs without replacing cron.
 
-Uatu is a single-binary wrapper you put in front of your existing crontab
-entries. Your job's output still reaches cron byte-for-byte, the exit code is
-preserved, and the environment is untouched — but every run is recorded
-locally, and you can get Discord or email alerts on failure, recovery, stale
-runs, and long runs.
+Uatu is a single-binary wrapper for crontab entries. The job's output still
+reaches cron byte-for-byte and its exit code is preserved; every run is
+recorded locally, and Discord or email alerts can be sent on failure,
+recovery, stale runs, and long runs.
 
 ```cron
 0 2 * * * /usr/local/bin/uatu run --name nightly-backup -- /usr/local/bin/backup
 */10 * * * * /usr/local/bin/uatu flush
 ```
 
-The foundational invariant: **wrapping a job with uatu must never make it
-behave differently than the bare cron line.** No observability failure —
-config, disk, database, network — may prevent or alter the job's execution.
-When something in uatu breaks, the job still runs and uatu degrades.
+**Wrapping a job never makes it behave differently than the bare cron line.**
+If uatu's config, disk, database, or network breaks, the job still runs and
+uatu degrades.
 
-> [!IMPORTANT]
-> **Uatu cannot detect runs that never start.** It only observes runs that
-> begin. If your crontab line has a typo, the cron daemon is dead, or the host
-> is offline, uatu will tell you nothing — there is no "nightly-backup hasn't
-> run in 3 days" alert in v1. For absence detection, pair uatu with an
-> external dead-man's-switch service such as [Healthchecks.io](https://healthchecks.io)
-> (or any similar ping-based monitor). This is the single biggest known blind
-> spot of v1 and the first item on the roadmap.
+Uatu only observes runs that start. A crontab typo, a dead cron daemon, or an
+offline host produces no alert.
 
 ## Install
 
-Preferred:
-
 ```sh
 brew install almeidx/tap/uatu
-```
-
-This installs the prebuilt GitHub Release artifact for Apple Silicon macOS or
-Linux (`x86_64` / `aarch64`).
-
-From crates.io:
-
-```sh
+# or
 cargo install uatu
 ```
 
-Or download a release archive directly from
-[GitHub Releases](https://github.com/almeidx/uatu/releases). Linux archives are
-fully static musl binaries: one binary that runs on any Linux of the last
-decade. Verify with the published SHA-256 checksums.
-
-Linux is the supported production platform. macOS builds may work for
-development, but cron/process semantics are only guaranteed (and CI-tested) on
-Linux.
+Static Linux binaries (`x86_64`, `aarch64`) with SHA-256 checksums are on
+[GitHub Releases](https://github.com/almeidx/uatu/releases). Linux is the
+supported platform; macOS builds are for development.
 
 ## Quick start
 
-The fastest path is the interactive wizard — it asks a short series of
-questions (every one has a default you can accept by pressing Enter), wires up
-reporters, and can fire a test notification at the end:
-
 ```sh
-uatu config wizard         # or: uatu init --interactive
+uatu config wizard         # interactive setup; or `uatu init` for a commented template
+uatu config validate       # strict: unknown keys, bad durations, bad regexes
+uatu notify test           # test message through each reporter
+uatu cron example --name nightly-backup   # crontab lines with absolute paths
 ```
-
-Prefer to hand-edit? Start from the commented template instead:
-
-```sh
-uatu init                  # writes a starter config (~/.config/uatu/uatu.toml)
-$EDITOR ~/.config/uatu/uatu.toml
-uatu config validate       # strict: catches typos, bad durations, bad regexes
-uatu notify test           # sends a marked test message through each reporter
-uatu cron example --name nightly-backup   # crontab lines to copy, with absolute paths
-```
-
-Then inspect:
 
 ```sh
 uatu history               # recent runs
-uatu history --json        # stable JSON (additive-only within v1.x)
-uatu show <run-id-prefix>  # one run in detail (≥4 unique chars is enough)
-uatu show <run-id> --stdout --stderr
+uatu show <run-id-prefix>  # one run; add --stdout / --stderr for captured output
 uatu status                # active and stale runs
 ```
 
-Uatu works with **no config at all**: it runs local-only (history + capture,
-no reporters), storing per-user state under `~/.local/state/uatu`.
+`history`, `show`, and `status` take `--json`. Without a config file uatu
+runs local-only: history and capture, no alerts.
 
 ## Wrapping cron lines
 
-Prepend `uatu run --name <id> --` to simple commands. For lines that depend on
-shell behavior (`cd`, pipes, redirects, `&&`, variable expansion), use shell
-mode with a single quoted string:
+Prepend `uatu run --name <id> --` to the command. For lines that need a shell
+(`cd`, pipes, redirects, `&&`), pass one quoted string with `--shell`:
 
 ```cron
 0 1 * * * /usr/local/bin/uatu run --name cleanup --shell -- 'cd /srv/app && ./cleanup.sh | tee cleanup.log'
 ```
 
-Notes that save debugging time:
-
-- **Always use absolute paths** — cron's PATH is usually just
-  `/usr/bin:/bin`. `uatu cron example` always prints the absolute path of the
-  uatu binary for exactly this reason.
-- Shell mode runs `$SHELL -c '<string>'` (not a login shell — cron does not
-  use one either, and a login shell would silently change PATH/env). Under
-  cron, `SHELL` is usually `/bin/sh`; when testing interactively your `$SHELL`
-  may be a different shell with different `-c` semantics. Test shell-mode
-  lines with the shell cron will actually use.
-- Uatu does not read, edit, or install crontabs. `uatu cron example` only
-  prints lines for you to paste.
-
-### Job identity — use `--name` for variable arguments
-
-Without `--name`, uatu infers a job id from the executable basename plus a
-hash of the user, working directory, mode, and **the full argument list**.
-That means a cron line like:
-
-```cron
-0 3 * * * uatu run -- backup --date $(date +%F)
-```
-
-produces a **new job id every day** (the argv changes daily), fragmenting
-history and breaking recovery/stale logic for that job. Any job with variable
-arguments must pass `--name`. `uatu history` prints a hint when it sees more
-than 10 distinct inferred ids sharing one basename within 30 days.
+- Use absolute paths: cron's `PATH` is usually `/usr/bin:/bin`.
+- Shell mode runs `$SHELL -c '<string>'`, not a login shell. Under cron
+  `SHELL` is usually `/bin/sh`.
+- Pass `--name` for any job whose arguments vary. Without it the job id is
+  derived from the full argument list, so `backup --date $(date +%F)` becomes
+  a new job every day.
 
 ### Exit codes
 
-`uatu run` returns the child's exit code whenever a child started. Beyond
-that, shell conventions apply: `124` configured timeout fired (GNU
-`timeout(1)` parity), `125` uatu-internal pre-start failure, `126` command
-found but not executable, `127` command not found, `128+N` child killed by
-signal N, `2` CLI usage errors. Caveat: a child that itself exits with
-124–127 is indistinguishable from these cases at the cron level; the run
-status stored by uatu disambiguates (`uatu show <run-id>`).
+`uatu run` returns the child's exit code. Otherwise:
 
-Notification, database, capture, log, prune, or flush failures **never**
-change the exit code cron sees.
+| Code | Meaning |
+| --- | --- |
+| 124 | `--timeout` fired |
+| 125 | uatu failed before starting the command |
+| 126 | command not executable |
+| 127 | command not found |
+| 128+N | child killed by signal N |
+| 2 | CLI usage error |
 
 ## Configuration
 
-One TOML file: `--config PATH`, else `$XDG_CONFIG_HOME/uatu/uatu.toml`
-(`~/.config/uatu/uatu.toml`), else `/etc/uatu/uatu.toml`. Run
-`uatu init --stdout` to see a fully commented sample.
+One TOML file: `--config PATH`, else `~/.config/uatu/uatu.toml`, else
+`/etc/uatu/uatu.toml`. `uatu init --stdout` prints every key with comments.
 
-`uatu config wizard` (alias `uatu init --interactive`) builds or updates this
-file interactively: a menu lets you pick what to configure — reporters,
-notification routing, per-job overrides, global/capture settings, retention and
-redaction — and every prompt offers a default. On a terminal you navigate menus
-with the **arrow keys or `j`/`k`** (type to filter long lists), Enter to choose,
-Space to toggle multi-selects, passwords masked; **Esc cancels the current
-section and steps back to the menu**, and Ctrl-C quits without saving. When input
-is piped or redirected it falls back to typing the option number, so it stays
-scriptable. It writes the file `0600`, keeps a `.bak` of any previous version,
-and can send a test notification through the reporters you just defined.
-
-Setting precedence: **CLI flag > job config > global config > built-in
-default**. `--env` entries merge over job-config `env` key-by-key.
-
-`uatu config validate` is strict (unknown keys are errors). At **runtime**
-unknown keys only warn and execution continues — a one-character typo must not
-silently turn all reporting off. Validate also flags job keys that change how
-the job *executes* (`cwd`, `env`, `timeout`) rather than just how it is
-observed, and warns when `expected_duration` exceeds `timeout`.
-
-### Events and reporters
-
-Immediate events are `success`, `failure`, `recovery`, `stale`, and `long_run`.
-Default: `["success", "failure"]`. Per-reporter `events` filters intersect
-with the job-effective set — "Discord gets everything, email only failures"
-needs no routing matrix.
-
-`digest` is special: its cadence comes only from `[notify].digest` and per-job
-`digest` overrides. Putting `digest` in `[notify].events` or
-`[jobs.<name>].events` has no effect (`config validate` warns about it). Only a
-reporter's own `events` filter may opt that reporter in or out of digests:
+Precedence: CLI flag > `[jobs.<name>]` > global > built-in default. At
+runtime unknown keys only warn; `uatu config validate` rejects them.
 
 ```toml
 [notify]
-events = ["success", "failure"]
+events = ["failure", "recovery"]   # success | failure | recovery | stale | long_run
 reporters = ["discord.default", "smtp.ops"]
-digest = "off"           # off | hourly | daily | weekly | monthly
+digest = "daily"                   # off | hourly | daily | weekly | monthly
 
 [reporters.discord.default]
 webhook_url = "https://discord.com/api/webhooks/..."
 
 [reporters.smtp.ops]
 host = "smtp.example.com"
-tls = "starttls"            # "starttls" | "smtps" | "none" (explicit, localhost only)
+tls = "starttls"                   # starttls | smtps | none
 from = "uatu@example.com"
 recipients = ["ops@example.com"]
-events = ["failure", "recovery", "stale"]   # no digest for this reporter
+events = ["failure", "stale"]      # this reporter only gets these
+
+[jobs.nightly-backup]
+timeout = "2h"
+expected_duration = "30m"
+digest = "off"
 ```
 
-> [!TIP]
-> **For frequent jobs (`*/5` health checks), don't alert on success** — that
-> trains everyone to mute the channel. Use the quiet profile:
-> `events = ["failure", "recovery"]`. `recovery` fires when a run succeeds
-> after a failure/timeout/stale/start-failure, independently of whether
-> `success` is enabled.
+- Default events are `success` and `failure`. A reporter's own `events`
+  narrows what that reporter receives.
+- `recovery` fires when a run succeeds after a failed one.
+- `long_run` fires once, mid-run, when the expected duration passes.
+  `--expected-duration` enables it; with `expected_duration` in config, add
+  `long_run` to the job's `events`.
+- A digest is one summary message per reporter, host, and UTC window,
+  covering the runs uatu observed. It is sent by the first `run` or `flush`
+  after the window closes and does not replace immediate alerts. A reporter
+  with an `events` list gets digests only if the list includes `digest`.
 
-If you still want regular visibility without one message per successful run,
-set `digest` globally or per job:
+## Delivery
 
-```toml
-[notify]
-digest = "hourly"
+`uatu run` sends alerts when the job ends, capped at 10s per reporter and 30s
+overall. Anything unsent is queued, and `uatu flush` retries it with backoff
+for up to 7 days. Stale runs are also alerted from `flush`, so keep the
+`*/10` flush line in your crontab.
 
-[jobs.frequent-health-check]
-events = ["failure", "recovery"]
-digest = "daily"         # a separate daily aggregate cohort
+Delivery is at-least-once: a retry after a timeout can produce a duplicate.
+Late notifications are marked as delayed.
 
-[jobs.no-summary]
-digest = "off"           # exclude this job from aggregates
-```
+## Output capture and retention
 
-Each digest is one aggregate message per eligible reporter, local host,
-effective cadence, and UTC window. Jobs with the same effective cadence are
-listed together; a per-job `off` override excludes that job, while another
-cadence places it in another aggregate cohort. Aggregates include observed
-jobs and executions, status counts, and duration statistics. They are sent by
-the first `run`/`flush` after the window closes.
+Passthrough to cron is immediate; capture runs separately and cannot slow it.
+By default uatu stores the first 64 KiB and the last 1 MiB of each stream.
+`capture_mode = "full"` stores everything and can fill the disk. Capture is
+skipped when free space is below `min_free_bytes` (default 100MB).
 
-Exceptionally large cohorts are left queued by `run` rather than spending its
-bounded post-child budget on aggregation; the recommended periodic `uatu
-flush` delivers them without that size guard.
-
-A digest is a summary of what uatu observed, not an inventory of the host's
-crontab: jobs with zero observed executions are absent, and it does not imply
-that missed runs were detected. Digests never replace or suppress configured
-immediate alerts: immediate network attempts run first, with at most 250ms of
-the existing post-child budget reserved to persist digest membership.
-
-Message limits keep complete summary lines and prioritize problem jobs and
-problem executions before up to three recent successes. Digests end with exact
-omitted-job-summary and omitted-execution-detail counts when necessary; these
-executions are still included in the aggregate totals. Once a cohort is
-delivered or expires, an execution recorded later for that same closed UTC
-window remains in local history but does not open a second digest.
-
-Timeouts report as `failure` events with timeout detail. `--expected-duration`
-sends one mid-run `long_run` alert (the CLI flag implies the alert; from
-config, add `long_run` to the job's `events`).
-
-### Delivery model
-
-`uatu run` sends its own alerts synchronously at run end, hard-capped (10s per
-reporter, 30s overall) so the wrapper never lingers — anything unfinished is
-queued. `uatu flush` retries the queue (backoff: 1m, 5m, 25m, 2h, then 6h,
-±20% jitter; Discord `Retry-After` honored; 7-day expiry). Inspection commands
-(`history`, `show`, `status`) reconcile and *enqueue* but **never** touch the
-network.
-
-Delivery is **at-least-once**: a timeout after the remote accepted can produce
-a duplicate on retry. Duplicates are possible by design; alerts are never
-silently dropped. Retried notifications are clearly marked delayed, with both
-the event time and the delivery time.
-
-> [!NOTE]
-> Stale-run alerts are detected at reconcile time and delivered by `run`/
-> `flush` — their latency is bounded by your flush cadence. That is why the
-> recommended crontab includes `*/10 * * * * /usr/local/bin/uatu flush`.
-
-## Output capture
-
-Raw passthrough to cron is immediate and unconditional. Capture happens on a
-separate path (line assembly → redaction → disk) and can never block or slow
-the passthrough.
-
-Default mode `capped` is bounded by construction: the first 64 KiB (head) is
-written as the run progresses, the last 1 MiB (tail) is kept in memory and
-written at run end, with a marker recording omitted bytes between them.
-Consequences worth knowing:
-
-- If the wrapper dies mid-run, the in-memory tail is lost — stale runs may
-  have **head-only capture**.
-- `capture_mode = "full"` is an explicit opt-in footgun: a runaway job can
-  fill the disk during the run. Retention only prunes during maintenance. The
-  free-space preflight (`min_free_bytes`, default 100MB) disables capture for new
-  runs on a nearly-full disk; mid-run write errors degrade capture for that
-  stream only. The job itself is never touched.
-
-Retention defaults: 30 days, 1 GB of captured output (oldest output deleted
-first; run metadata is kept so history stays explainable). Pruning runs from
-`uatu flush`, or manually via `uatu prune [--dry-run]`; it stays out of the
-post-child path so an old or very large state directory cannot delay cron.
+Runs are kept for 30 days and captured output up to 1 GB, oldest removed
+first. Pruning runs from `uatu flush` or `uatu prune [--dry-run]`.
 
 ## Redaction
 
-Configured literals and regexes (plus automatic literals for your webhook
-URLs and SMTP passwords) are applied **before anything is stored or sent**:
-captured output, the stored argv/shell string, the operational log, Discord
-and email messages. Environment variable *values* are never stored at all —
-names only. Raw passthrough to cron is intentionally not redacted.
+`[redaction]` literals and regexes, plus your webhook URLs and SMTP passwords,
+are removed from everything uatu stores or sends: captured output, the
+recorded command line, the log, and notifications. Environment variable
+values are never stored. Passthrough to cron is not redacted.
 
-Limitations (documented, by design): rules are single-line, applied to raw
-bytes line-by-line with a 1 MiB assembly cap — a secret straddling a
-fragment boundary of an enormous unbroken line can escape; multi-line secrets
-are out of scope for v1. **Invalid redaction config fails safe**: the job
-still runs, but capture and reporters are disabled for that run
-(metadata-only) and `uatu config validate` exits nonzero.
-
-## Failure policy (what breaks when things break)
-
-| Problem | Behavior |
-| --- | --- |
-| No config | local-only (history + capture, no reporters) |
-| Invalid TOML / bad table | local-only / that table defaults; warning to stderr + log |
-| Unknown config key | runtime: warn and continue; `validate`: hard error |
-| Invalid redaction | run executes; metadata-only; reporters disabled |
-| State dir / DB unavailable | passthrough: no history/capture/queue/prune; child unaffected |
-| DB newer than binary | same passthrough, with an "upgrade uatu" message |
-| Low disk (preflight) | metadata-only for that run, warning |
-| Mid-run capture I/O error | that stream degrades; child never signaled/blocked |
-| Reporter down | bounded sync attempt, then queued for `flush`; exit code unchanged |
-| Wrapper killed (TERM/INT/HUP) | child group gets TERM→KILL, real result recorded, events enqueued |
-| Wrapper crash / power loss | run marked `stale` at next reconcile, stale alert queued |
-
-Stale detection is pid-reuse- and reboot-proof: liveness is pid **plus**
-`/proc` start time **plus** kernel boot id, never a bare `kill(pid, 0)`.
+Rules match within a single line. If the redaction config is invalid the job
+still runs, but capture and alerts are disabled for that run.
 
 ## State
 
-Per Unix user by default: `~/.local/state/uatu` (override with `--data-dir`
-or `global.data_dir`). Contains the SQLite database (WAL mode), captured
-output (`output/<job>/<run>/`), the JSONL operational log, and the flush
-lock. Directories are 0700, files 0600.
+`~/.local/state/uatu` per user (`--data-dir` or `global.data_dir` to change):
+a SQLite database, captured output, and a JSONL log. Directories are 0700 and
+files 0600. The directory must be on a local filesystem, not NFS.
 
-The state directory must be on a **local filesystem** — SQLite and `flock`
-over NFS are unsupported.
+If the state directory or database is unavailable, the job runs as plain
+passthrough with no history. A run whose wrapper died (crash, power loss) is
+marked `stale` the next time uatu looks.
 
 ## JSON output
 
-`--json` (on `history`, `show`, `status`) is stable but unversioned:
-additive-only within v1.x — fields are never renamed, removed, or re-typed.
-Timestamps are RFC 3339 UTC strings, durations integer milliseconds, byte
-counts integers, enums snake_case, absent values `null`. Feature-detect by
-key presence.
-
-## Not in v1 (deliberately)
-
-Missed-run detection (see the warning at the top), daemons/schedulers,
-crontab management, TUI/watch mode, stopping active jobs, overlap alerts
-(overlapping runs are allowed and recorded), deb/rpm packages, shell
-completions, system-wide multi-user state, Discord/email file attachments,
-built-in generic secret detectors.
+`--json` is additive-only: fields are never renamed, removed, or re-typed.
+Timestamps are RFC 3339 UTC, durations integer milliseconds, enums
+snake_case, absent values `null`.
 
 ## Development
 
-Requires a stable Rust toolchain (Rust 1.96 or newer).
+Rust 1.96 or newer.
 
 ```sh
-cargo test          # unit + integration + reporter tests (Linux)
+cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
-
-CI runs the test suite and builds the release targets. Merging a release PR
-publishes `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
-and `aarch64-apple-darwin` binaries with SHA-256 checksums.
 
 License: Apache-2.0.

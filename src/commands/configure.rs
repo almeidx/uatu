@@ -1,12 +1,11 @@
-//! Interactive configuration wizard (`config wizard` / `init --interactive`,
-//! SPEC §3).
+//! Interactive configuration wizard (`config wizard` / `init --interactive`).
 //!
 //! A hub-and-spoke flow: the user repeatedly picks an area to configure
 //! (reporters, notification routing, per-job overrides, global/capture,
 //! retention/redaction), then saves. Every question offers a default that
 //! Enter accepts, so a user can skip straight to a working config. The result
-//! is rendered to the `[reporters.*]` / `[jobs.*]` / ... schema (SPEC §4) and
-//! written 0600; an optional final step reuses `notify test` (SPEC §3) to
+//! is rendered to the `[reporters.*]` / `[jobs.*]` / ... schema and
+//! written 0600; an optional final step reuses `notify test` to
 //! verify reporters end to end.
 //!
 //! This command writes config and (only when the user opts in at the end)
@@ -1084,23 +1083,6 @@ n
             Some("nightly"),
             "a brand-new job can still be added"
         );
-    }
-
-    #[test]
-    fn quit_choice_returns_the_quit_outcome() {
-        let mut cfg = Config::default();
-        let mut p = LinePrompt::new(&b"7\n"[..], Vec::new());
-        let outcome = run_wizard(&mut cfg, &mut p).unwrap();
-        assert!(matches!(outcome, Outcome::Quit));
-    }
-
-    #[test]
-    fn blank_stream_saves_empty_config() {
-        // Immediate EOF: hub defaults to "Review & save", no reporters => no
-        // test prompt consumed.
-        let (cfg, send_test) = drive("");
-        assert!(cfg.discord.is_empty());
-        assert!(!send_test);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! State directory layout and preparation (SPEC §7): dirs 0700, files 0600.
+//! State directory layout and preparation: dirs 0700, files 0600.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -19,7 +19,7 @@ impl Paths {
     }
 }
 
-/// Errors here put `run` into passthrough mode (SPEC §10).
+/// Errors here put `run` into passthrough mode.
 pub fn prepare(state_dir: &Path) -> std::io::Result<Paths> {
     mkdir_0700_all(state_dir)?;
     let output = state_dir.join("output");
@@ -57,7 +57,7 @@ pub fn write_0600(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Free bytes available to unprivileged users on the filesystem holding
-/// `path` (statvfs; SPEC §6 storage preflight). None when undeterminable.
+/// `path` (statvfs; storage preflight). None when undeterminable.
 pub fn free_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;

@@ -1,4 +1,4 @@
-//! Aggregate-digest cohorts (SPEC §8): one cohort per (event, reporter, host,
+//! Aggregate-digest cohorts: one cohort per (event, reporter, host,
 //! period, UTC window). Runs join a cohort through membership rows in
 //! `deliveries`; the cohort row carries the shared state machine, and a
 //! claimed cohort is aggregated in SQL so memory stays bounded however many
@@ -393,7 +393,7 @@ WHERE id=?1 AND state='queued' AND next_attempt_ms <= ?5"#,
             return Ok(None);
         }
         // Once the cohort-wide backoff is due, every current queued member is
-        // part of this attempt even if a legacy row carries a later timestamp.
+        // part of this attempt.
         tx.execute(
             r#"UPDATE deliveries
 SET state='sending', owner_pid=?2, owner_start_ticks=?3, owner_boot_id=?4

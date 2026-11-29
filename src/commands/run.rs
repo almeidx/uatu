@@ -1,4 +1,4 @@
-//! `uatu run` (SPEC §3, §6): the wrapper. The foundational invariant — output
+//! `uatu run`: the wrapper. The foundational invariant — output
 //! reaches cron byte-for-byte, the exit status is preserved, and no
 //! observability failure may prevent or alter the job's execution.
 
@@ -58,7 +58,7 @@ pub struct RunArgs {
     pub cmd: Vec<OsString>,
 }
 
-// Exit codes (SPEC §3): 124 timeout, 125 internal pre-start, 126 not
+// Exit codes: 124 timeout, 125 internal pre-start, 126 not
 // executable, 127 not found, 128+N signal.
 const EXIT_TIMEOUT: i32 = 124;
 const EXIT_INTERNAL: i32 = 125;
@@ -93,7 +93,7 @@ impl CapturePlan {
 }
 
 pub fn cmd_run(args: RunArgs) -> i32 {
-    // ----- config (lenient: SPEC §10) -----
+    // ----- config (lenient) -----
     let loaded = config::load_runtime(args.state.config.as_deref());
     let cfg = &loaded.config;
     if let Some(err) = &loaded.invalid {
@@ -101,7 +101,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     }
     loaded.warnings.iter().for_each(warn);
 
-    // ----- redaction (SPEC §9): invalid → metadata-only, reporters disabled -----
+    // ----- redaction: invalid → metadata-only, reporters disabled -----
     let (redactor, redaction_invalid) = match loaded.redactor() {
         Ok(r) => (r, None),
         Err(e) => (Redactor::empty(), Some(e)),
@@ -120,12 +120,12 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         ExecMode::Direct
     };
     if args.shell && args.cmd.len() != 1 {
-        // CLI usage error before any child starts (SPEC §3).
+        // CLI usage error before any child starts.
         error("--shell requires exactly one command string after --");
         return 2;
     }
 
-    // ----- identity (SPEC §5) -----
+    // ----- identity -----
     let argv_lossy: Vec<String> = args
         .cmd
         .iter()
@@ -159,11 +159,11 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         },
     );
 
-    // ----- state (SPEC §10: failure → passthrough) -----
-    // Opening includes forward-only migrations. A legacy queue may make a
-    // migration expensive, but state maintenance must never hold the child
-    // start indefinitely; the run degrades to passthrough after the normal
-    // SQLite contention budget.
+    // ----- state (failure → passthrough) -----
+    // Opening includes forward-only migrations, which can be expensive on an
+    // old database, but state maintenance must never hold the child start
+    // indefinitely; the run degrades to passthrough after the normal SQLite
+    // contention budget.
     let state = match State::open(
         cfg,
         args.state.data_dir.as_deref(),
@@ -193,7 +193,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         );
     }
 
-    // ----- storage preflight (SPEC §6) -----
+    // ----- storage preflight -----
     let mut capture = match eff.capture_mode {
         _ if metadata_only => CapturePlan::Off,
         CaptureMode::Off => CapturePlan::Off,
@@ -225,7 +225,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     // observable, SIGTERM/SIGINT/SIGHUP get the orderly TERM-then-KILL path.
     let signals = install_signals();
 
-    // ----- record run start (liveness identity: SPEC §6) -----
+    // ----- record run start (liveness identity) -----
     let me = liveness::current();
     let start_ms = now_ms();
     let (argv_json, shell_cmd) = match mode {
@@ -277,12 +277,12 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         &run.log_ids(),
     );
 
-    // ----- pre-start checks → 125 (SPEC §3) -----
+    // ----- pre-start checks → 125 -----
     if let Some(msg) = missing_cwd(&eff) {
         return run.finish_start_failure(EXIT_INTERNAL, &msg);
     }
 
-    // ----- spawn child in a new process group (SPEC §6) -----
+    // ----- spawn child in a new process group -----
     // Both readers must exist before the child can write into either pipe.
     // If reservation fails, run once with inherited output and retain history.
     let stop = Arc::new(AtomicBool::new(false));
@@ -311,7 +311,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     };
     run.record_child_pid(child.id());
 
-    // ----- stream pumps + capture (SPEC §6) -----
+    // ----- stream pumps + capture -----
     let run_dir = paths.run_output_dir(&job_id, &run_id);
     if capture.keep().is_some()
         && (eff.capture_stdout || eff.capture_stderr)
@@ -355,7 +355,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     });
 
     // EOF arrives immediately unless a detached child holds the pipe open;
-    // in that case stop draining after a short grace (SPEC §6: detached
+    // in that case stop draining after a short grace (detached
     // children are ignored, noted in metadata when detectable).
     let (detached, mut stdout_meta, mut stderr_meta) = match streams {
         Some(((out_pump, out_capture), (err_pump, err_capture))) => {
@@ -393,7 +393,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         }
     }
 
-    // ----- final record (SPEC §3, §7) -----
+    // ----- final record -----
     let exit = classify_exit(&supervised.status, supervised.timeout_fired);
     let end_ms = now_ms();
     run.finish(&RunOutcome {
@@ -420,7 +420,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         ],
     );
 
-    // ----- events + bounded delivery (SPEC §8) -----
+    // ----- events + bounded delivery -----
     if run.can_report() {
         let mut events_to_send = if exit.status == RunStatus::Success {
             let recovered = db
@@ -440,7 +440,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             events_to_send.push(Event::LongRun);
         }
         // Interrupted wrappers and unavailable reporter workers enqueue
-        // without sending (SPEC §3).
+        // without sending.
         let enqueue_only = supervised.interrupted_by.is_some() || long_run_deferred;
         run.deliver_events(&events_to_send, enqueue_only, end_ms);
     }
@@ -457,7 +457,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     exit.wrapper_exit
 }
 
-/// State unavailable: still run the child faithfully (SPEC §10), observing
+/// State unavailable: still run the child faithfully, observing
 /// nothing.
 fn run_passthrough(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> i32 {
     if let Some(msg) = missing_cwd(eff) {
@@ -496,7 +496,7 @@ fn spawn_error_exit_code(e: &std::io::Error) -> i32 {
 fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     let mut command = match mode {
         ExecMode::Shell => {
-            // SPEC §3: `$SHELL -c`, NOT `-l` — login shells diverge from cron.
+            // `$SHELL -c`, NOT `-l` — login shells diverge from cron.
             let shell = std::env::var_os("SHELL")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| OsString::from("/bin/sh"));
@@ -515,7 +515,7 @@ fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     }
     // Only adds/overrides; the rest of the environment is inherited untouched.
     command.envs(&eff.env);
-    command.process_group(0); // signal fanout to the whole job (SPEC §6)
+    command.process_group(0); // signal fanout to the whole job
     command
 }
 
@@ -547,9 +547,9 @@ struct Supervised {
 }
 
 /// Wait for the child. The configured timeout and an interruption of the
-/// wrapper itself (SPEC §3) both end the run by TERM-then-KILL of its
+/// wrapper itself both end the run by TERM-then-KILL of its
 /// process group. `on_long_run` fires once if the expected duration passes
-/// first (SPEC §6).
+/// first.
 fn supervise(
     child: &mut Child,
     mut signals: Option<Signals>,
@@ -591,7 +591,7 @@ fn supervise(
     }
 }
 
-/// SPEC §3: TERM the process group, wait the kill-grace, then KILL the group.
+/// TERM the process group, wait the kill-grace, then KILL the group.
 fn term_then_kill(child: &mut Child, pgid: i32, grace: Duration) -> ExitStatus {
     unsafe {
         libc::killpg(pgid, libc::SIGTERM);
@@ -626,7 +626,7 @@ fn classify_exit(status: &ExitStatus, timeout_fired: bool) -> Exit {
     let signal = status.signal();
     let signal_no = signal.map(i64::from);
     if timeout_fired {
-        // Timeout always wins: status `timeout`, exit 124 (SPEC §3, §7).
+        // Timeout always wins: status `timeout`, exit 124.
         return Exit {
             status: RunStatus::Timeout,
             exit_code: Some(i64::from(EXIT_TIMEOUT)),
@@ -768,7 +768,7 @@ fn set_nonblocking(fd: i32) {
     }
 }
 
-/// Raw passthrough pump (SPEC §6): bytes go to the parent fd the moment they
+/// Raw passthrough pump: bytes go to the parent fd the moment they
 /// arrive; capture sees a copy via an unbounded channel. Returns true on EOF
 /// (false = stopped while a detached child still held the pipe).
 fn pump(
@@ -861,7 +861,7 @@ struct Observed<'a> {
     /// False in metadata-only mode and under an unusable config file.
     reporters_enabled: bool,
     /// `--expected-duration` on the command line asks for the long_run alert
-    /// even when the job's events do not list it (SPEC §3).
+    /// even when the job's events do not list it.
     long_run_implied: bool,
 }
 
@@ -907,7 +907,7 @@ impl Observed<'_> {
     }
 
     /// The child never started: record it and report it as a failure event
-    /// with start detail (SPEC §8). Returns the reserved exit code.
+    /// with start detail. Returns the reserved exit code.
     fn finish_start_failure(&mut self, code: i32, msg: &str) -> i32 {
         error(msg);
         self.state
@@ -931,7 +931,7 @@ impl Observed<'_> {
         code
     }
 
-    /// Long-run alert (SPEC §6): fires once, mid-run, off the supervisor
+    /// Long-run alert: fires once, mid-run, off the supervisor
     /// thread so kill semantics stay timing-independent. The run row is
     /// marked whether or not anything is sent. The worker uses its own DB
     /// connection. `Err` means the worker could not be started.
@@ -989,8 +989,8 @@ impl Observed<'_> {
 
     /// Queue and synchronously attempt this run's immediate events first,
     /// then queue its digest membership and opportunistically flush
-    /// already-queued deliveries, all within the shared post-child budget
-    /// (SPEC §3, §8). With `enqueue_only`, nothing is sent. Reconcile and
+    /// already-queued deliveries, all within the shared post-child budget.
+    /// With `enqueue_only`, nothing is sent. Reconcile and
     /// retention stay in inspection/maintenance commands: both can scan
     /// unbounded local state and must not delay a completed cron job.
     fn deliver_events(&self, events_to_send: &[Event], enqueue_only: bool, digest_event_ms: i64) {
@@ -1069,7 +1069,7 @@ impl Observed<'_> {
         // happens only after this run's immediate alerts have been attempted.
         self.queue_digest(&digest_reporters, digest_event_ms, overall_deadline);
 
-        // Opportunistic delivery only if the flush lock is free (SPEC §7).
+        // Opportunistic delivery only if the flush lock is free.
         if let Some(ctx) = &ctx
             && !remaining(overall_deadline).is_zero()
             && let Ok(Some(_guard)) = lock::try_acquire(&paths.lock)
