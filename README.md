@@ -21,15 +21,28 @@ offline host produces no alert.
 
 ## Install
 
+Linux is the only supported platform. Static binaries (`x86_64`, `aarch64`)
+with SHA-256 checksums are on
+[GitHub Releases](https://github.com/almeidx/uatu/releases):
+
 ```sh
-brew install almeidx/tap/uatu
-# or
-cargo install uatu
+REPO=almeidx/uatu
+VERSION=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  "https://github.com/$REPO/releases/latest" | sed 's|.*/tag/v||')
+TARGET=$(uname -m)-unknown-linux-musl
+BASE=https://github.com/$REPO/releases/download/v$VERSION
+curl -fsSLO "$BASE/uatu-$VERSION-$TARGET.tar.gz"
+curl -fsSLO "$BASE/uatu-$VERSION-$TARGET.tar.gz.sha256"
+sha256sum -c "uatu-$VERSION-$TARGET.tar.gz.sha256"
+tar -xzf "uatu-$VERSION-$TARGET.tar.gz"
+sudo install -m 0755 uatu /usr/local/bin/uatu
 ```
 
-Static Linux binaries (`x86_64`, `aarch64`) with SHA-256 checksums are on
-[GitHub Releases](https://github.com/almeidx/uatu/releases). Linux is the
-only supported platform.
+To build from source instead:
+
+```sh
+cargo install --git https://github.com/almeidx/uatu
+```
 
 ## Quick start
 
