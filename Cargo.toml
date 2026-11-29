@@ -2,7 +2,7 @@
 name = "uatu"
 version = "0.1.1-alpha.9"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 license = "Apache-2.0"
 description = "Observe cron jobs without replacing cron: wrap commands, keep history, get alerts"
 repository = "https://github.com/almeidx/uatu"
