@@ -3,6 +3,37 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.0.0] - 2026-11-29
+
+- chore: drop external spec references, prune tests, simplify README
+- deps: Lock file maintenance (#78)
+- deps: Update patch/minor dependencies (#77)
+- fix(capture): count tail bytes lost to a failed end-of-run write as omitted
+- refactor: untangle state, delivery, config and command layers
+- deps: Lock file maintenance (#76)
+- deps: Update patch/minor dependencies (#74)
+- deps: Update Rust crate jiff to v1 (#75)
+- deps: Lock file maintenance (#73)
+- deps: Update patch/minor dependencies (#72)
+- deps: Lock file maintenance (#71)
+- deps: Update patch/minor dependencies (#70)
+- deps: Lock file maintenance (#69)
+- deps: Update Rust crate rusqlite to 0.41.1 (#68)
+- deps: Lock file maintenance (#67)
+- deps: Update patch/minor dependencies (#66)
+- deps: Lock file maintenance (#65)
+- deps: Update patch/minor dependencies (#64)
+- deps: Lock file maintenance (#63)
+- deps: Update patch/minor dependencies (#62)
+- deps: Lock file maintenance (#61)
+- deps: Lock file maintenance (#60)
+- deps: Update Rust crate rand to 0.10.3 (#59)
+- chore: delete CLAUDE.md symlink
+- deps: Lock file maintenance (#58)
+- fix: preserve job execution when output workers fail
+- chore: migrate project to Rust 2024 edition
+
+
 ## [0.1.1-alpha.9] - 2026-09-18
 
 - deps: Lock file maintenance (#56)
