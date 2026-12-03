@@ -47,10 +47,7 @@ EOF
 sudo dnf install uatu
 ```
 
-The key's fingerprint is `E24E5216F8F7623055A806469D332CA71800DFB8`. On RHEL 8
-and its rebuilds, set `gpgcheck=0`: their rpm cannot check this key's package
-signatures, and `repo_gpgcheck` still verifies the index with the checksum of
-each package.
+The key's fingerprint is `E24E5216F8F7623055A806469D332CA71800DFB8`.
 
 Elsewhere, static binaries with SHA-256 checksums are on
 [GitHub Releases](https://github.com/almeidx/uatu/releases):
