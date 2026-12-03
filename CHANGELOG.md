@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.0.1] - 2026-12-03
+
+- docs: remove the tarball install instructions
+- docs: drop the RHEL 8 note from the install instructions
+- feat: publish .deb and .rpm packages to a signed package repository
+
+
 ## [1.0.0] - 2026-11-29
 
 - chore(renovate): run on fridays and tidy config
