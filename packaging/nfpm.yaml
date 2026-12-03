@@ -1,0 +1,21 @@
+# The .deb and .rpm packages. Built by scripts/package.sh, which sets the PACKAGE_* variables.
+name: uatu
+arch: ${PACKAGE_ARCH}
+platform: linux
+version: ${PACKAGE_VERSION}
+version_schema: none
+release: 1
+section: utils
+maintainer: almeidx <github@almeidx.dev>
+description: "Observe cron jobs without replacing cron: wrap commands, keep history, get alerts"
+homepage: https://github.com/almeidx/uatu
+license: Apache-2.0
+
+contents:
+  - src: ${PACKAGE_BINARY}
+    dst: /usr/bin/uatu
+    expand: true
+    file_info:
+      mode: 0755
+  - src: LICENSE
+    dst: /usr/share/licenses/uatu/LICENSE

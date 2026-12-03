@@ -103,6 +103,9 @@ jobs:
           cd dist
           sha256sum "$archive" > "$archive.sha256"
 
+      - name: Build packages
+        run: scripts/package.sh ${{ matrix.target }}
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:

@@ -21,8 +21,38 @@ offline host produces no alert.
 
 ## Install
 
-Linux is the only supported platform. Static binaries (`x86_64`, `aarch64`)
-with SHA-256 checksums are on
+Linux is the only supported platform, on `x86_64` and `aarch64`. On Debian,
+Ubuntu and the RHEL family, uatu comes from a package repository and updates
+with the rest of the system.
+
+```sh
+# Debian, Ubuntu
+sudo install -d /etc/apt/keyrings
+sudo curl -fsSL https://pkgs.almeidx.dev/key.asc -o /etc/apt/keyrings/almeidx.asc
+echo "deb [signed-by=/etc/apt/keyrings/almeidx.asc] https://pkgs.almeidx.dev/apt stable main" |
+  sudo tee /etc/apt/sources.list.d/almeidx.list
+sudo apt update && sudo apt install uatu
+```
+
+```sh
+# RHEL, AlmaLinux, Rocky Linux, Fedora
+sudo tee /etc/yum.repos.d/almeidx-rpm.repo << 'EOF'
+[almeidx-rpm]
+name=almeidx
+baseurl=https://pkgs.almeidx.dev/rpm/$basearch
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://pkgs.almeidx.dev/key.asc
+EOF
+sudo dnf install uatu
+```
+
+The key's fingerprint is `E24E5216F8F7623055A806469D332CA71800DFB8`. On RHEL 8
+and its rebuilds, set `gpgcheck=0`: their rpm cannot check this key's package
+signatures, and `repo_gpgcheck` still verifies the index with the checksum of
+each package.
+
+Elsewhere, static binaries with SHA-256 checksums are on
 [GitHub Releases](https://github.com/almeidx/uatu/releases):
 
 ```sh

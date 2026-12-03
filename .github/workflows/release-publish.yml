@@ -84,13 +84,15 @@ jobs:
           cd dist
           sha256sum "$archive" > "$archive.sha256"
 
+      - name: Build packages
+        run: scripts/package.sh ${{ matrix.target }}
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: uatu-${{ matrix.target }}
-          path: |
-            dist/uatu-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz
-            dist/uatu-${{ needs.version.outputs.version }}-${{ matrix.target }}.tar.gz.sha256
+          path: dist/*
+          if-no-files-found: error
 
   release:
     name: Create Tag & Release
@@ -150,6 +152,20 @@ jobs:
           mkdir -p release-assets
           find artifacts -type f -exec cp {} release-assets/ \;
           ls -la release-assets/
+
+      # Signs the .rpm files where they are, so the release below has the files the repository serves.
+      - name: Publish to the package repository
+        uses: almeidx/publish-package-repo@v1
+        with:
+          repo-name: almeidx
+          packages: |
+            release-assets/*.deb
+            release-assets/*.rpm
+          bucket: pkgs
+          endpoint: ${{ secrets.R2_ENDPOINT }}
+          access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          gpg-private-key: ${{ secrets.REPO_GPG_KEY }}
 
       - name: Create GitHub Release
         env:
