@@ -19,3 +19,5 @@ contents:
       mode: 0755
   - src: LICENSE
     dst: /usr/share/licenses/uatu/LICENSE
+  - src: target/THIRD-PARTY-LICENSES.txt
+    dst: /usr/share/licenses/uatu/THIRD-PARTY-LICENSES.txt
