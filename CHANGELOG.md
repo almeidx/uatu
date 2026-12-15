@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.0.2] - 2026-12-15
+
+- build: include LICENSE in the release archive (#86)
+- deps: Update patch/minor dependencies (#84)
+- deps: Lock file maintenance (#85)
+- deps: Update patch/minor dependencies (#82)
+- deps: Lock file maintenance (#83)
+
+
 ## [1.0.1] - 2026-12-03
 
 - docs: remove the tarball install instructions
