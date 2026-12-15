@@ -80,7 +80,7 @@ jobs:
           VERSION="${{ needs.version.outputs.version }}"
           mkdir -p dist
           archive="uatu-${VERSION}-${{ matrix.target }}.tar.gz"
-          tar -C target/${{ matrix.target }}/release -czf "dist/$archive" uatu
+          tar -czf "dist/$archive" -C target/${{ matrix.target }}/release uatu -C "$PWD" LICENSE
           cd dist
           sha256sum "$archive" > "$archive.sha256"
 
