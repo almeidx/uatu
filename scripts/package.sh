@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 # Wraps the release binary of a target into a .deb and an .rpm in dist/. The binary is static, so
-# one package per architecture runs on every distribution. Also writes the licenses of the crates in
-# the binary to target/THIRD-PARTY-LICENSES.txt, for the packages and the release archive.
-# Downloads nfpm and cargo-about unless they are installed.
+# one package per architecture runs on every distribution. Downloads nfpm unless it is installed.
 #
 # Usage: package.sh <x86_64-unknown-linux-musl|aarch64-unknown-linux-musl>
 set -euo pipefail
@@ -19,36 +17,18 @@ case "$target" in
 esac
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
-# download <url> <sha256>: fetches a release archive to $tmp/archive.tar.gz.
-download() {
-  curl -fsSL -o "$tmp/archive.tar.gz" "$1"
-  echo "$2  $tmp/archive.tar.gz" | sha256sum --check --quiet
-}
-
 nfpm=nfpm
 if ! command -v nfpm > /dev/null; then
   nfpm_version=2.49.0
-  download "https://github.com/goreleaser/nfpm/releases/download/v$nfpm_version/nfpm_${nfpm_version}_Linux_x86_64.tar.gz" \
-    2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
-  tar -xzf "$tmp/archive.tar.gz" -C "$tmp" nfpm
+  nfpm_sha256=2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  curl -fsSL -o "$tmp/nfpm.tar.gz" \
+    "https://github.com/goreleaser/nfpm/releases/download/v$nfpm_version/nfpm_${nfpm_version}_Linux_x86_64.tar.gz"
+  echo "$nfpm_sha256  $tmp/nfpm.tar.gz" | sha256sum --check --quiet
+  tar -xzf "$tmp/nfpm.tar.gz" -C "$tmp" nfpm
   nfpm="$tmp/nfpm"
 fi
-
-cargo_about=cargo-about
-if ! command -v cargo-about > /dev/null; then
-  cargo_about_release=cargo-about-0.9.3-x86_64-unknown-linux-musl
-  download "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$cargo_about_release.tar.gz" \
-    3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
-  tar -xzf "$tmp/archive.tar.gz" -C "$tmp" --strip-components=1 "$cargo_about_release/cargo-about"
-  cargo_about="$tmp/cargo-about"
-fi
-
-# The binary holds every crate it depends on, and their licenses ask for their text to come with it.
-"$cargo_about" generate --locked --fail --config packaging/about.toml \
-  --output-file target/THIRD-PARTY-LICENSES.txt packaging/third-party-licenses.hbs
 
 export PACKAGE_ARCH="$arch"
 export PACKAGE_BINARY="target/$target/release/uatu"

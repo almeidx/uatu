@@ -75,18 +75,17 @@ jobs:
           file target/${{ matrix.target }}/release/uatu
           (ldd target/${{ matrix.target }}/release/uatu 2>&1 || true) | grep -Eq 'not a dynamic|statically linked'
 
-      - name: Build packages
-        run: scripts/package.sh ${{ matrix.target }}
-
-      # After the packages: scripts/package.sh writes the third-party licenses.
       - name: Package artifact
         run: |
           VERSION="${{ needs.version.outputs.version }}"
+          mkdir -p dist
           archive="uatu-${VERSION}-${{ matrix.target }}.tar.gz"
-          tar -czf "dist/$archive" -C target/${{ matrix.target }}/release uatu \
-            -C "$PWD" LICENSE -C "$PWD/target" THIRD-PARTY-LICENSES.txt
+          tar -czf "dist/$archive" -C target/${{ matrix.target }}/release uatu -C "$PWD" LICENSE
           cd dist
           sha256sum "$archive" > "$archive.sha256"
+
+      - name: Build packages
+        run: scripts/package.sh ${{ matrix.target }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
