@@ -20,7 +20,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 
 use crate::liveness::Liveness;
 
@@ -56,8 +56,8 @@ crate::util::string_enum! {
 macro_rules! sql_string_enum {
     ($name:ident, $what:literal) => {
         impl ToSql for $name {
-            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-                Ok(self.as_str().into())
+            fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(a)
             }
         }
 
