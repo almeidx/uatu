@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.0.3] - 2026-12-18
+
+- build: add a pacman package (#90)
+- deps: Update patch/minor dependencies (#88)
+- deps: Lock file maintenance (#89)
+
+
 ## [1.0.2] - 2026-12-15
 
 - build: include LICENSE in the release archive (#86)
