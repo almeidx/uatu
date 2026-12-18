@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Wraps the release binary of a target into a .deb and an .rpm in dist/. The binary is static, so
-# one package per architecture runs on every distribution. Downloads nfpm unless it is installed.
+# Wraps the release binary of a target into a .deb, an .rpm and a pacman package in dist/. The binary
+# is static, so one package per architecture runs on every distribution. Downloads nfpm unless it is
+# installed.
 #
 # Usage: package.sh <x86_64-unknown-linux-musl|aarch64-unknown-linux-musl>
 set -euo pipefail
@@ -32,9 +33,10 @@ fi
 
 export PACKAGE_ARCH="$arch"
 export PACKAGE_BINARY="target/$target/release/uatu"
-# apt and dnf sort a prerelease before its release only when it is spelled 1.2.3~beta.1.
-export PACKAGE_VERSION="${version/-/\~}"
 mkdir -p dist
+# Each format sorts a prerelease before its release only when it is spelled its way:
+# 1.2.3-beta.1 becomes 1.2.3~beta.1 for apt and dnf, and 1.2.3beta.1 for pacman.
 for packager in deb rpm; do
-  "$nfpm" package --config packaging/nfpm.yaml --packager "$packager" --target dist/
+  PACKAGE_VERSION="${version/-/\~}" "$nfpm" package --config packaging/nfpm.yaml --packager "$packager" --target dist/
 done
+PACKAGE_VERSION="${version/-/}" "$nfpm" package --config packaging/nfpm.yaml --packager archlinux --target dist/

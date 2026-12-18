@@ -1,4 +1,4 @@
-# The .deb and .rpm packages. Built by scripts/package.sh, which sets the PACKAGE_* variables.
+# The .deb, .rpm and pacman packages. Built by scripts/package.sh, which sets the PACKAGE_* variables.
 name: uatu
 arch: ${PACKAGE_ARCH}
 platform: linux
