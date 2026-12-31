@@ -4,6 +4,9 @@
 mod common;
 
 use common::{FakeDiscord, TestEnv};
+use std::io::Read;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn discord_config(url: &str, events: &str) -> String {
@@ -498,6 +501,83 @@ fn detached_children_noted_and_do_not_block_exit() {
     let run = env.latest_run();
     assert_eq!(run["status"], "success");
     assert_eq!(run["detached_children"], true, "noted in metadata");
+}
+
+#[test]
+fn detached_child_holding_only_one_stream_is_noted() {
+    let runs = [
+        "sleep 5 2>/dev/null & exit 0",
+        "sleep 5 >/dev/null & exit 0",
+    ]
+    .map(|script| {
+        let env = TestEnv::new();
+        let child = env
+            .cmd(&["run", "--", "sh", "-c", script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        (script, env, child)
+    });
+    for (script, env, mut child) in runs {
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{script}");
+        assert_eq!(env.latest_run()["detached_children"], true, "{script}");
+    }
+}
+
+#[test]
+fn output_within_the_drain_grace_is_still_passed_through() {
+    let env = TestEnv::new();
+    let script = "(sleep 1; echo late) & exit 0";
+    let (code, out, _) = env.run_code(&["run", "--", "sh", "-c", script]);
+    assert_eq!((code, out.as_str()), (0, "late\n"));
+    assert_eq!(env.latest_run()["detached_children"], false);
+}
+
+/// Run `cmd`, close the reader of its stdout (or stderr) after the first line,
+/// and return the exit code as a shell reports it (128+N for signal N).
+fn exit_after_reader_closes(mut cmd: Command, stderr: bool) -> i32 {
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    if stderr {
+        cmd.stderr(writer);
+    } else {
+        cmd.stdout(writer);
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd); // holds the test's copy of the write end
+    let mut line = [0; 5];
+    reader.read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"line\n");
+    drop(reader);
+    let status = child.wait().unwrap();
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap())
+}
+
+#[test]
+fn closed_output_reader_ends_the_job_like_bare_cron_and_is_not_detached() {
+    for (script, expected) in [
+        ("while :; do echo line; done", 128 + libc::SIGPIPE),
+        // SIGPIPE ignored: the job sees EPIPE and picks its own exit code.
+        ("trap '' PIPE; while echo line; do :; done; exit 7", 7),
+    ] {
+        for stderr in [false, true] {
+            let script = format!("{}{script}", if stderr { "exec >&2; " } else { "" });
+            let mut bare = Command::new("sh");
+            bare.args(["-c", &script]);
+            let code = exit_after_reader_closes(bare, stderr);
+            assert_eq!(code, expected, "bare: {script}");
+
+            let env = TestEnv::new();
+            // The timeout only bounds a job that never sees its pipe close.
+            let wrapped = env.cmd(&["run", "--timeout", "10s", "--", "sh", "-c", &script]);
+            let code = exit_after_reader_closes(wrapped, stderr);
+            assert_eq!(code, expected, "wrapped: {script}");
+            assert_eq!(env.latest_run()["detached_children"], false, "{script}");
+        }
+    }
 }
 
 #[test]
