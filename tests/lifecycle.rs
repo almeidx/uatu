@@ -88,16 +88,32 @@ fn timeout_signals_whole_process_group() {
     );
 }
 
-/// Run `cmd` launched with SIGCHLD set to `action`, which survives exec. A
-/// wrapper that cannot see its child exit never returns, so the wait is bounded.
-fn output_with_sigchld(
+/// The signals whose action uatu, or the Rust runtime in it, changes.
+const CHANGED_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGPIPE,
+    libc::SIGCHLD,
+];
+
+/// Run `cmd` launched with only the signals in `ignored` ignored, which
+/// survives exec. A wrapper that cannot see its child exit never returns, so
+/// the wait is bounded.
+fn output_with_ignored(
     mut cmd: std::process::Command,
-    action: libc::sighandler_t,
+    ignored: &[libc::c_int],
 ) -> std::process::Output {
     use std::os::unix::process::CommandExt;
+    let actions = CHANGED_SIGNALS.map(|sig| {
+        let ignore = ignored.contains(&sig);
+        (sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL })
+    });
     unsafe {
         cmd.pre_exec(move || {
-            libc::signal(libc::SIGCHLD, action);
+            for (sig, action) in actions {
+                libc::signal(sig, action);
+            }
             Ok(())
         });
     }
@@ -115,6 +131,14 @@ fn output_with_sigchld(
     let out = child.wait_with_output().unwrap();
     assert!(exited, "{cmd:?} did not return: {out:?}");
     out
+}
+
+/// A sandbox with a recorded run and one that can only run in passthrough:
+/// its state dir is a file, so state cannot be prepared.
+fn recorded_and_passthrough() -> [TestEnv; 2] {
+    let no_state = TestEnv::new();
+    std::fs::write(no_state.state_dir(), "x").unwrap();
+    [TestEnv::new(), no_state]
 }
 
 #[test]
@@ -140,7 +164,7 @@ fn ignored_sigchld_preserves_exit_codes() {
             (&["--env", "PATH=/nonexistent", "--", "command"], 127),
         ] {
             let args = [&["run"], args].concat();
-            let out = output_with_sigchld(env.cmd(&args), libc::SIG_IGN);
+            let out = output_with_ignored(env.cmd(&args), &[libc::SIGCHLD]);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(expect), "{args:?}: {err}");
             assert_eq!(err.contains("running passthrough"), passthrough, "{err}");
@@ -150,35 +174,68 @@ fn ignored_sigchld_preserves_exit_codes() {
 }
 
 #[test]
-fn child_inherits_sigchld_action_of_the_launcher() {
-    const PRINT: &str = "grep SigIgn /proc/self/status";
-    let bare = |program: &str, args: &[&str]| {
-        let mut cmd = std::process::Command::new(program);
+fn child_inherits_the_signal_actions_of_the_launcher() {
+    const PRINT: &str = "grep -E ^Sig(Blk|Ign|Cgt) /proc/self/status";
+    let bare = |ignored: &[libc::c_int]| {
+        let mut args = PRINT.split(' ');
+        let mut cmd = std::process::Command::new(args.next().unwrap());
         cmd.args(args);
-        cmd
-    };
-    let sigchld_ignored = |cmd, action| {
-        let out = output_with_sigchld(cmd, action);
-        let text = String::from_utf8(out.stdout).unwrap();
-        let mask = text.strip_prefix("SigIgn:").expect("SigIgn line").trim();
-        u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGCHLD - 1)) != 0
+        let out = output_with_ignored(cmd, ignored);
+        String::from_utf8(out.stdout).unwrap()
     };
     let direct: Vec<&str> = PRINT.split(' ').collect();
-    let env = TestEnv::new();
-    let no_state = TestEnv::new();
-    std::fs::write(no_state.state_dir(), "x").unwrap();
+    let path = format!("PATH={}", std::env::var("PATH").unwrap());
+    let envs = recorded_and_passthrough();
 
-    for (action, expect) in [(libc::SIG_IGN, true), (libc::SIG_DFL, false)] {
-        // bash, because dash resets SIGCHLD for its own children.
-        for cmd in [bare(direct[0], &direct[1..]), bare("bash", &["-c", PRINT])] {
-            assert_eq!(sigchld_ignored(cmd, action), expect, "bare command");
+    let mut cases: Vec<Vec<libc::c_int>> = CHANGED_SIGNALS.iter().map(|&sig| vec![sig]).collect();
+    cases.push(vec![]);
+    cases.push(CHANGED_SIGNALS.to_vec());
+    for ignored in cases {
+        let expect = bare(&ignored);
+        let line = expect.lines().find(|l| l.starts_with("SigIgn:")).unwrap();
+        let mask = u64::from_str_radix(line["SigIgn:".len()..].trim(), 16).unwrap();
+        for sig in CHANGED_SIGNALS {
+            let bit = mask & (1 << (sig - 1)) != 0;
+            assert_eq!(bit, ignored.contains(&sig), "bare: {sig} in {ignored:?}");
         }
-        for env in [&env, &no_state] {
-            let run_direct = [&["run", "--"], &direct[..]].concat();
-            for args in [&run_direct[..], &["run", "--shell", "--", PRINT]] {
-                let mut cmd = env.cmd(args);
+        for env in &envs {
+            for args in [
+                [&["run", "--"], &direct[..]].concat(),
+                // An overridden PATH makes std fork, with or without a hook.
+                [&["run", "--env", &path, "--"], &direct[..]].concat(),
+                // The shell is bash, because dash resets SIGCHLD for its own
+                // children.
+                vec![
+                    "run",
+                    "--shell",
+                    "--",
+                    "grep -E '^Sig(Blk|Ign|Cgt)' /proc/self/status",
+                ],
+            ] {
+                let mut cmd = env.cmd(&args);
                 cmd.env("SHELL", "bash");
-                assert_eq!(sigchld_ignored(cmd, action), expect, "{args:?}");
+                let out = output_with_ignored(cmd, &ignored);
+                let got = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(got, expect, "{args:?}, ignored: {ignored:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn signal_ignored_at_start_does_not_end_the_run() {
+    use libc::{SIGHUP, SIGINT, SIGTERM};
+    for env in recorded_and_passthrough() {
+        for sent in [SIGHUP, SIGINT, SIGTERM] {
+            // Another ignored signal must not protect the run from this one.
+            let other = if sent == SIGHUP { SIGINT } else { SIGHUP };
+            for (ignored, sleep, expect) in [(sent, "0.4", 7), (other, "30", 128 + SIGTERM)] {
+                // Ends in 7, unless the wrapper reacts and TERMs the job.
+                let script = format!("kill -{sent} $PPID; sleep {sleep}; exit 7");
+                let args = ["run", "--", "sh", "-c", &script];
+                let out = output_with_ignored(env.cmd(&args), &[ignored]);
+                let context = format!("sent {sent}, ignored {ignored:?}: {out:?}");
+                assert_eq!(out.status.code(), Some(expect), "{context}");
             }
         }
     }
