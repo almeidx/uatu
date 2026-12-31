@@ -376,6 +376,14 @@ fn warnings_do_not_need_a_thread() {
     // More messages follow: the job cannot start either.
     assert!(err.starts_with(&expected));
 
+    // A pipe with room for everything, however late it is read.
+    let short = TestEnv::new();
+    short.write_config("[global]\ntypo_key = true\n");
+    let mut cmd = short.cmd(&["run", "--", "true"]);
+    limited(&mut cmd);
+    let err = String::from_utf8(cmd.output().unwrap().stderr).unwrap();
+    assert!(err.contains("typo_key"), "{err}");
+
     let (_reader, writer, _) = blocking_pipe(4096);
     let mut cmd = env.cmd(&["run", "--", "true"]);
     limited(&mut cmd);
