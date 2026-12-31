@@ -525,6 +525,125 @@ fn detached_child_holding_only_one_stream_is_noted() {
     }
 }
 
+/// A config under which a debug build captures about 1 MB/s of short lines, so
+/// that passthrough gets far ahead of capture.
+fn slow_capture_config(mode: &str) -> String {
+    let rules: Vec<String> = (0..16).map(|i| format!("\"[a-z]+{i}=[^ ]+\"")).collect();
+    format!(
+        "[global]\nmin_free_bytes = \"0 B\"\ncapture_mode = \"{mode}\"\ncapture_head_bytes = \"1KB\"\ncapture_tail_bytes = \"1KB\"\n[redaction]\nregex = [{}]\n",
+        rules.join(", ")
+    )
+}
+
+#[test]
+fn detached_writer_that_never_pauses_does_not_hold_the_run() {
+    let mut runs = [("capped", false), ("full", true)].map(|(mode, on_stderr)| {
+        let env = TestEnv::new();
+        env.write_config(&slow_capture_config(mode));
+        let redirect = if on_stderr { "exec >&2; " } else { "" };
+        let script = format!("{redirect}seq 1 20000; timeout 20 yes & exit 3");
+        let mut cmd = env.cmd(&["run", "--", "sh", "-c", &script]);
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        if on_stderr {
+            cmd.stderr(writer);
+        } else {
+            cmd.stdout(writer);
+        }
+        let child = cmd.spawn().unwrap();
+        drop(cmd); // holds the test's copy of the write end
+        // Reading slower than `yes` writes keeps the job's pipe full.
+        let output = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut buf = [0; 64 * 1024];
+            while let Ok(n @ 1..) = reader.read(&mut buf) {
+                output.extend_from_slice(&buf[..n]);
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            output
+        });
+        (mode, on_stderr, env, child, output)
+    });
+    // uatu waits about 2.5s; the writer would go on for 20s.
+    let all_ended = common::wait_until(Duration::from_secs(10), || {
+        runs.iter_mut()
+            .all(|(.., child, _)| child.try_wait().unwrap().is_some())
+    });
+    for (.., child, _) in &mut runs {
+        let _ = child.kill(); // only one that is still running
+    }
+    assert!(all_ended, "a run waited for the detached writer");
+    for (mode, on_stderr, env, mut child, output) in runs {
+        assert_eq!(child.wait().unwrap().code(), Some(3), "{mode}");
+        let output = output.join().unwrap();
+        let job: String = (1..=20_000).map(|i| format!("{i}\n")).collect();
+        assert!(output.starts_with(job.as_bytes()), "{mode}: job output cut");
+
+        let run = env.latest_run();
+        assert_eq!(run["detached_children"], true, "{mode}");
+        let meta = &run[if on_stderr { "stderr" } else { "stdout" }];
+        let bytes = |field: &str| meta[field].as_u64().unwrap() as usize;
+        let (output, after) = output.split_at(bytes("bytes_total"));
+        assert_eq!(after.starts_with(b"uatu: "), on_stderr, "{mode}");
+        assert_eq!(after.is_empty(), !on_stderr, "{mode}");
+        let (stored, omitted) = (bytes("bytes_stored"), bytes("bytes_omitted"));
+        assert_eq!(stored + omitted, output.len(), "{mode}: {meta}");
+        let reason = meta["reason"].as_str().unwrap();
+        assert!(reason.contains("a detached child"), "{mode}: {reason}");
+
+        // What is stored stops before the end, and the reason says how far.
+        let file = std::fs::read(meta["path"].as_str().unwrap()).unwrap();
+        if mode == "full" {
+            assert_eq!(file.len(), stored);
+            assert!(output.starts_with(&file));
+            let missing = format!("stops {omitted} bytes before the end");
+            assert!(reason.ends_with(&missing), "{reason}");
+        } else {
+            assert_eq!(stored, 2000, "head and tail");
+            assert!(output.starts_with(&file[..1000]));
+        }
+    }
+}
+
+#[test]
+fn stream_that_reached_its_end_keeps_its_whole_capture() {
+    // Capture needs about 1.5s for the first and 5s for the others, which is
+    // longer than uatu waits for the backlog of a stream that is still held.
+    let runs = [
+        ("yes '' | head -c 1000000", "stdout", false),
+        (
+            "sleep 15 >/dev/null & yes '' | head -c 3000000",
+            "stdout",
+            true,
+        ),
+        (
+            "sleep 15 2>/dev/null & yes '' | head -c 3000000 >&2",
+            "stderr",
+            true,
+        ),
+    ]
+    .map(|(script, stream, detached)| {
+        let env = TestEnv::new();
+        env.write_config(&slow_capture_config("full"));
+        let child = env
+            .cmd(&["run", "--", "sh", "-c", script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        (script, stream, detached, env, child)
+    });
+    for (script, stream, detached, env, mut child) in runs {
+        assert_eq!(child.wait().unwrap().code(), Some(0), "{script}");
+        let run = env.latest_run();
+        assert_eq!(run["detached_children"], detached, "{script}");
+        let meta = &run[stream];
+        assert_eq!(meta["bytes_stored"], meta["bytes_total"], "{script}");
+        assert_eq!(meta["bytes_omitted"], 0, "{script}");
+        assert!(meta["reason"].is_null(), "{script}: {meta}");
+    }
+}
+
 #[test]
 fn output_within_the_drain_grace_is_still_passed_through() {
     let env = TestEnv::new();

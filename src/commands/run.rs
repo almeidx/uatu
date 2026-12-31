@@ -7,9 +7,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -66,6 +65,13 @@ const EXIT_NOT_EXECUTABLE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
 
 const DIGEST_QUEUE_MAX_RESERVE: Duration = Duration::from_millis(250);
+
+/// How long output is still drained after the child's exit while a detached
+/// child holds a pipe open.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long capture may then still work on its backlog of such a pipe.
+const CAPTURE_BACKLOG_GRACE: Duration = Duration::from_millis(500);
 
 /// What this run does with the copy of the child's output.
 enum CapturePlan {
@@ -347,23 +353,24 @@ pub fn cmd_run(args: RunArgs) -> i32 {
 
     // EOF arrives immediately unless a detached child holds the pipe open;
     // in that case stop draining after a short grace (detached
-    // children are ignored, noted in metadata when detectable).
+    // children are ignored, noted in metadata when detectable). Only a
+    // stream that is still open then may lose its capture backlog.
     let (detached, mut stdout_meta, mut stderr_meta) = match streams {
         Some(((out_pump, out_capture), (err_pump, err_capture))) => {
-            let drain_deadline = Instant::now() + Duration::from_secs(2);
+            let drain_deadline = Instant::now() + DRAIN_GRACE;
             while !(out_pump.is_finished() && err_pump.is_finished())
                 && Instant::now() < drain_deadline
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
             stop.store(true, Ordering::SeqCst);
-            let out_end = out_pump.join();
-            let err_end = err_pump.join();
+            let out_open = matches!(out_pump.join(), Ok(PumpEnd::StillOpen));
+            let err_open = matches!(err_pump.join(), Ok(PumpEnd::StillOpen));
+            let give_up_at = Instant::now() + CAPTURE_BACKLOG_GRACE;
             (
-                matches!(out_end, Ok(PumpEnd::StillOpen))
-                    || matches!(err_end, Ok(PumpEnd::StillOpen)),
-                join_capture(out_capture),
-                join_capture(err_capture),
+                out_open || err_open,
+                join_capture(out_capture, out_open.then_some(give_up_at)),
+                join_capture(err_capture, err_open.then_some(give_up_at)),
             )
         }
         None => (false, CaptureMeta::default(), CaptureMeta::default()),
@@ -716,6 +723,7 @@ fn reserve_pumps(stop: &Arc<AtomicBool>) -> std::io::Result<(ReservedPump, Reser
 
 struct StreamCapture {
     task: std::io::Result<JoinHandle<CaptureMeta>>,
+    give_up_at: Arc<OnceLock<Instant>>,
     raw_total: Arc<AtomicU64>,
 }
 
@@ -732,11 +740,19 @@ fn start_stream(
     let (capture_tx, capture) = match capture {
         Some((keep, path)) => {
             let (tx, rx) = mpsc::channel::<Vec<u8>>();
-            let task = spawn_capture(keep, path, Arc::clone(redactor), rx);
+            let give_up_at = Arc::new(OnceLock::new());
+            let task = spawn_capture(
+                keep,
+                path,
+                Arc::clone(redactor),
+                rx,
+                Arc::clone(&give_up_at),
+            );
             (
                 task.is_ok().then_some(tx),
                 Some(StreamCapture {
                     task,
+                    give_up_at,
                     raw_total: Arc::clone(&raw_total),
                 }),
             )
@@ -751,10 +767,15 @@ fn start_stream(
     (handle, capture)
 }
 
-fn join_capture(capture: Option<StreamCapture>) -> CaptureMeta {
+/// Wait for the capture of a stream whose pump has ended: for all of it, or
+/// only until `give_up_at` if that is set.
+fn join_capture(capture: Option<StreamCapture>, give_up_at: Option<Instant>) -> CaptureMeta {
     let Some(capture) = capture else {
         return CaptureMeta::default();
     };
+    if let Some(at) = give_up_at {
+        let _ = capture.give_up_at.set(at);
+    }
     let bytes_total = capture.raw_total.load(Ordering::SeqCst);
     let mut meta = match capture.task {
         Ok(task) => task.join().unwrap_or_default(),
@@ -780,55 +801,72 @@ fn set_nonblocking(fd: i32) {
 /// Raw passthrough pump: bytes go to the parent fd the moment they
 /// arrive; capture sees a copy via an unbounded channel. Returning closes the
 /// pipe.
+///
+/// `stop` is set only after the job has exited, so everything the job wrote
+/// is by then read or in the pipe. A pipe is first in, first out: reading as
+/// many bytes as it held after the stop was noticed passes on all of the
+/// job's output, however fast a detached child adds more behind it.
 fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
     let src_fd = input.pipe.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
+    // Once the stop is noticed: how much of what the pipe held is still unread.
+    let mut unread_at_stop: Option<usize> = None;
     loop {
-        let mut pfd = libc::pollfd {
-            fd: src_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let r = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if r < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return PumpEnd::ReadFailed;
+        if unread_at_stop.is_none() && stop.load(Ordering::SeqCst) {
+            unread_at_stop = Some(bytes_in_pipe(src_fd));
         }
-        if r > 0 {
-            loop {
-                let n =
-                    unsafe { libc::read(src_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n == 0 {
-                    return PumpEnd::Eof;
+        let n = unsafe { libc::read(src_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n == 0 {
+            return PumpEnd::Eof;
+        }
+        if n < 0 {
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::WouldBlock if unread_at_stop.is_some() => {
+                    return PumpEnd::StillOpen;
                 }
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    match err.kind() {
-                        std::io::ErrorKind::WouldBlock => break,
-                        std::io::ErrorKind::Interrupted => continue,
-                        _ => return PumpEnd::ReadFailed,
-                    }
-                }
-                let n = n as usize;
-                input.raw_total.fetch_add(n as u64, Ordering::SeqCst);
-                // Passthrough first, before any capture work.
-                if !write_all_fd(dest_fd, &buf[..n]) {
-                    // Parent pipe gone (cron died): closing our read end
-                    // propagates EPIPE to the child like the bare line would.
-                    return PumpEnd::WriteFailed;
-                }
-                if let Some(tx) = &input.capture_tx {
-                    let _ = tx.send(buf[..n].to_vec());
-                }
+                std::io::ErrorKind::WouldBlock if wait_readable(src_fd) => continue,
+                std::io::ErrorKind::Interrupted => continue,
+                _ => return PumpEnd::ReadFailed,
             }
         }
-        if stop.load(Ordering::SeqCst) {
-            return PumpEnd::StillOpen;
+        let n = n as usize;
+        input.raw_total.fetch_add(n as u64, Ordering::SeqCst);
+        // Passthrough first, before any capture work.
+        if !write_all_fd(dest_fd, &buf[..n]) {
+            // Parent pipe gone (cron died): closing our read end
+            // propagates EPIPE to the child like the bare line would.
+            return PumpEnd::WriteFailed;
+        }
+        if let Some(tx) = &input.capture_tx {
+            let _ = tx.send(buf[..n].to_vec());
+        }
+        if let Some(unread) = &mut unread_at_stop {
+            // Reading on until a byte is newer than the stop, instead of
+            // ending at 0, lets a pipe that is closed by now report its EOF.
+            match unread.checked_sub(n) {
+                Some(rest) => *unread = rest,
+                None => return PumpEnd::StillOpen,
+            }
         }
     }
+}
+
+fn bytes_in_pipe(fd: i32) -> usize {
+    let mut n: libc::c_int = 0;
+    unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+    n as usize
+}
+
+/// Wait until `fd` has data or EOF, but at most 100 ms. False if it cannot be
+/// polled.
+fn wait_readable(fd: i32) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+    r >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
 }
 
 fn write_all_fd(fd: i32, mut data: &[u8]) -> bool {
@@ -1319,6 +1357,36 @@ mod tests {
         let (end, total) = run_stopped_pump(reader, &dest);
         assert_eq!((end, total), (PumpEnd::StillOpen, OUT.len() as u64));
         assert_eq!(std::fs::read(dest.path()).unwrap(), OUT);
+    }
+
+    #[test]
+    fn stopped_pump_passes_on_what_the_pipe_held_but_not_an_endless_writer() {
+        // A socket holds more than one read buffer; a pipe does so only when
+        // enlarged, which fails once the user has many pipes open.
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let job: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        writer.write_all(&job).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let refill =
+            move || while Instant::now() < deadline && writer.write_all(&[b'y'; 4096]).is_ok() {};
+        std::thread::spawn(refill);
+        // A destination slower than the writer: the source never runs empty.
+        let (mut slow_reader, dest) = std::io::pipe().unwrap();
+        let output = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut buf = [0; 16 * 1024];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut slow_reader, &mut buf) {
+                output.extend_from_slice(&buf[..n]);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            output
+        });
+        let (end, total) = run_stopped_pump(reader, &dest);
+        drop(dest);
+        let output = output.join().unwrap();
+        assert_eq!((end, total), (PumpEnd::StillOpen, output.len() as u64));
+        assert!(output.starts_with(&job));
+        assert!(output.len() < 1 << 20, "read on: {} bytes", output.len());
     }
 
     #[test]
