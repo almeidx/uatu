@@ -318,7 +318,14 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             .stdout(job_stdio(libc::STDOUT_FILENO))
             .stderr(job_stdio(libc::STDERR_FILENO));
     }
-    let mut child = match spawn_child(command, &to_restore) {
+    let without_hook = || {
+        let mut command = build_command(&args.cmd, mode, &eff);
+        if pumps.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        command
+    };
+    let mut child = match spawn_child(command, &to_restore, without_hook) {
         Ok(c) => c,
         Err(e) => {
             return run.finish_start_failure(
@@ -495,7 +502,8 @@ fn run_passthrough(
         return EXIT_INTERNAL;
     }
     let signals = install_signals();
-    let mut child = match spawn_child(build_command(cmd, mode, eff), to_restore) {
+    let build = || build_command(cmd, mode, eff);
+    let mut child = match spawn_child(build(), to_restore, build) {
         Ok(c) => c,
         Err(e) => {
             error(format_args!("cannot start command: {e}"));
@@ -550,8 +558,13 @@ fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
 
 /// Start the child with the signals in `to_restore` ignored. That takes a
 /// hook, and any hook makes std fork instead of using posix_spawn, so there is
-/// none when the list is empty.
-fn spawn_child(mut command: Command, to_restore: &[libc::c_int]) -> std::io::Result<Child> {
+/// none when the list is empty. A hook cannot be removed from a command:
+/// `without_hook` builds the same one again.
+fn spawn_child(
+    mut command: Command,
+    to_restore: &[libc::c_int],
+    without_hook: impl FnOnce() -> Command,
+) -> std::io::Result<Child> {
     if to_restore.is_empty() {
         return command.spawn();
     }
@@ -565,7 +578,16 @@ fn spawn_child(mut command: Command, to_restore: &[libc::c_int]) -> std::io::Res
             Ok(())
         });
     }
-    command.spawn()
+    command.spawn().or_else(|e| {
+        // An error means that the job did not run. std's fork path needs a
+        // socketpair, which a sandbox can deny; posix_spawn does not. If the
+        // command itself is at fault, this fails with the same error.
+        let child = without_hook().spawn()?;
+        warn(format_args!(
+            "cannot pass an ignored SIGCHLD or SIGPIPE on to the job: {e}"
+        ));
+        Ok(child)
+    })
 }
 
 /// The signals that were ignored at start, and that the child inherits ignored

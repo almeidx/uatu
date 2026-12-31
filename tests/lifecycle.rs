@@ -241,6 +241,81 @@ fn signal_ignored_at_start_does_not_end_the_run() {
     }
 }
 
+/// Make socketpair(2) fail in `cmd`, as a sandbox can.
+fn deny_socketpair(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        // The first word of the filter's input is the system call number.
+        let filter = [
+            libc::BPF_STMT((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
+            libc::BPF_JUMP(
+                (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                libc::SYS_socketpair as u32,
+                0,
+                1,
+            ),
+            libc::BPF_STMT(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+            ),
+            libc::BPF_STMT(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ALLOW,
+            ),
+        ];
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn job_starts_where_ignored_signals_cannot_be_passed_on() {
+    const LOST: &str = "cannot pass an ignored SIGCHLD or SIGPIPE on to the job";
+    for env in recorded_and_passthrough() {
+        let not_executable = env.dir.path().join("not-executable");
+        std::fs::write(&not_executable, "").unwrap();
+        for (cmd, expect) in [
+            (&["sh", "-c", "echo ran; exit 7"][..], 7),
+            (&["/nonexistent/command"], 127),
+            (&[not_executable.to_str().unwrap()], 126),
+        ] {
+            let args = [&["run", "--"], cmd].concat();
+            let start_error = |err: &str| {
+                let line = err.lines().find(|l| l.contains("cannot start command"));
+                line.map(str::to_string)
+            };
+            let normal = output_with_ignored(env.cmd(&args), &[]);
+            let normal_err = String::from_utf8_lossy(&normal.stderr);
+            // An ignored SIGHUP is inherited without a hook, so nothing is lost.
+            for (sig, lost) in [
+                (libc::SIGCHLD, true),
+                (libc::SIGPIPE, true),
+                (libc::SIGHUP, false),
+            ] {
+                let mut denied = env.cmd(&args);
+                deny_socketpair(&mut denied);
+                let out = output_with_ignored(denied, &[sig]);
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(expect), "{cmd:?}: {err}");
+                assert_eq!(out.stdout, normal.stdout, "{cmd:?}: ran once");
+                assert_eq!(start_error(&err), start_error(&normal_err), "{cmd:?}");
+                let warned = err.contains(LOST);
+                assert_eq!(warned, lost && expect == 7, "{cmd:?}, {sig}: {err}");
+            }
+        }
+    }
+}
+
 #[test]
 fn interruption_forwards_term_records_and_enqueues_only() {
     let server = FakeDiscord::start(vec![]);
