@@ -472,6 +472,106 @@ fn stale_detection_pid_reuse_and_reboot() {
     assert_eq!(embed["color"], 0x95A5A6, "stale is grey");
 }
 
+/// Another process can see a live wrapper as dead, for example from a
+/// container that shares the state dir but not /proc.
+#[test]
+fn result_after_a_premature_stale_mark_replaces_it() {
+    let env = TestEnv::new();
+    let gate = env.dir.path().join("gate");
+    let wait_for_gate = format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display());
+    let mut wrapper = env
+        .cmd(&["run", "--name", "shared", "--", "sh", "-c", &wait_for_gate])
+        .spawn()
+        .unwrap();
+    assert!(common::wait_until(Duration::from_secs(5), || {
+        env.state_dir().join("uatu.db").exists()
+            && env
+                .sql()
+                .execute(
+                    "UPDATE runs SET wrapper_pid=99999999 WHERE child_pid IS NOT NULL",
+                    [],
+                )
+                .is_ok_and(|rows| rows == 1)
+    }));
+    let stale = env.latest_run();
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["end_is_detection_time"], true);
+
+    std::fs::write(&gate, "").unwrap();
+    assert_eq!(wrapper.wait().unwrap().code(), Some(0));
+    let run = env.latest_run();
+    assert_eq!(run["status"], "success");
+    assert_eq!(run["exit_code"], 0);
+    assert_eq!(run["end_is_detection_time"], false);
+    let shown = env
+        .run_ok(&["show", run["run_id"].as_str().unwrap()])
+        .stdout;
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(!shown.contains("detection time"), "{shown}");
+    assert!(!shown.contains("duration:   -"), "{shown}");
+}
+
+#[test]
+fn run_without_a_recorded_result_keeps_its_exit_code_and_alerts_nothing() {
+    for (trigger, warning) in [
+        (
+            "BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            "cannot record run start: refused",
+        ),
+        (
+            "BEFORE UPDATE OF status ON runs BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            "cannot record run result: refused",
+        ),
+        (
+            "AFTER UPDATE OF child_pid ON runs BEGIN DELETE FROM runs; END",
+            "cannot record run result: its row is gone",
+        ),
+    ] {
+        let server = FakeDiscord::start(vec![]);
+        let env = TestEnv::new();
+        env.write_config(&discord_config(&server.url(), r#"["failure"]"#));
+        std::fs::create_dir(env.state_dir()).unwrap();
+        env.db();
+        env.sql()
+            .execute_batch(&format!("CREATE TRIGGER fault {trigger}"))
+            .unwrap();
+
+        let (code, out, err) = env.run_code(&["run", "--", "sh", "-c", "echo hi; exit 37"]);
+        assert_eq!((code, out.as_str()), (37, "hi\n"), "{trigger}");
+        assert!(err.contains(warning), "{err}");
+        assert_eq!(err.matches("cannot record").count(), 1, "{err}");
+        let deliveries: i64 = env
+            .sql()
+            .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(deliveries, 0, "{trigger}");
+        assert_eq!(server.hit_count(), 0, "{trigger}");
+    }
+}
+
+#[test]
+fn long_run_of_an_unrecorded_run_alerts_nothing() {
+    let server = FakeDiscord::start(vec![]);
+    let env = TestEnv::new();
+    env.write_config(&discord_config(&server.url(), r#"["long_run"]"#));
+    std::fs::create_dir(env.state_dir()).unwrap();
+    env.db();
+    env.sql()
+        .execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON runs BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    let args = ["run", "--expected-duration", "50ms", "--", "sleep", "0.5"];
+    assert_eq!(env.run_code(&args).0, 0);
+    let oplog = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
+    assert!(oplog.contains("long_run_detected"), "{oplog}");
+    let deliveries: i64 = env
+        .sql()
+        .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(deliveries, 0);
+}
+
 #[test]
 fn long_run_alert_fires_once_mid_run() {
     let server = FakeDiscord::start(vec![]);

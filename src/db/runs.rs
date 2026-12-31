@@ -281,14 +281,18 @@ wrapper_pid, wrapper_start_ticks, boot_id, expected_duration_ms
         Ok(())
     }
 
-    pub fn finish_run(&self, run_id: &str, o: &RunOutcome<'_>) -> Result<(), StateError> {
-        self.conn.execute(
+    /// Record the run's result. That includes a run marked stale by a process
+    /// that could not see its wrapper: the result replaces the detection time.
+    /// `false` when the row is gone or already holds a result, which is never
+    /// overwritten.
+    pub fn finish_run(&self, run_id: &str, o: &RunOutcome<'_>) -> Result<bool, StateError> {
+        let changed = self.conn.execute(
             r#"UPDATE runs SET
-status=?2, end_ms=?3, exit_code=?4, signal_no=?5, timeout_fired=?6,
+status=?2, end_ms=?3, end_is_detection=0, exit_code=?4, signal_no=?5, timeout_fired=?6,
 interrupted_by=?7, start_error=?8, detached_children=?9,
 stdout_path=?10, stdout_bytes_total=?11, stdout_bytes_stored=?12, stdout_bytes_omitted=?13, stdout_reason=?14,
 stderr_path=?15, stderr_bytes_total=?16, stderr_bytes_stored=?17, stderr_bytes_omitted=?18, stderr_reason=?19
-WHERE run_id=?1"#,
+WHERE run_id=?1 AND status IN ('active', 'stale')"#,
             params![
                 run_id,
                 o.end.status(),
@@ -311,7 +315,7 @@ WHERE run_id=?1"#,
                 o.stderr.reason,
             ],
         )?;
-        Ok(())
+        Ok(changed == 1)
     }
 
     /// `false` when the run was no longer active: someone else already

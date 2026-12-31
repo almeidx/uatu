@@ -249,7 +249,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         }
         ExecMode::Shell => (None, Some(redactor.redact_str(&argv_lossy[0]))),
     };
-    let recorded = match db.insert_run(&RunStart {
+    let record = match db.insert_run(&RunStart {
         run_id: &run_id,
         job_id: &job_id,
         job_id_inferred: inferred_basename.is_some(),
@@ -267,10 +267,10 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         wrapper: &me,
         expected_duration_ms: eff.expected_duration.map(duration_ms_i64),
     }) {
-        Ok(()) => true,
+        Ok(()) => Record::Open,
         Err(e) => {
             warn(format_args!("cannot record run start: {e}"));
-            false
+            Record::Unavailable
         }
     };
     let mut run = Observed {
@@ -280,7 +280,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         me: &me,
         run_id: &run_id,
         job_id: &job_id,
-        recorded,
+        record,
         reporters_enabled: !metadata_only && loaded.invalid.is_none(),
         long_run_implied: args.expected_duration.is_some(),
     };
@@ -442,7 +442,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     );
 
     // ----- events + bounded delivery -----
-    if run.can_report() {
+    if run.can_report_result() {
         let mut events_to_send = if status == RunStatus::Success {
             let recovered = db
                 .last_terminal_status_before(&job_id, start_ms, &run_id)
@@ -1016,6 +1016,18 @@ fn pass_on(fd: i32, mut data: &[u8], stop: &AtomicBool) -> Result<(), Lost> {
     Ok(())
 }
 
+/// This run's row, as the wrapper's own writes left it.
+#[derive(Clone, Copy, PartialEq)]
+enum Record {
+    /// Inserted, waiting for the result.
+    Open,
+    /// Holds this run's result, so events about the result may refer to it.
+    Finished,
+    /// Never inserted, or without this run's result. Nothing that depends on
+    /// the row is attempted.
+    Unavailable,
+}
+
 /// One run that has a state directory to be recorded in: what its
 /// bookkeeping and reporting steps share.
 struct Observed<'a> {
@@ -1025,9 +1037,7 @@ struct Observed<'a> {
     me: &'a Liveness,
     run_id: &'a str,
     job_id: &'a str,
-    /// Whether the run row exists and is current. Once a write to it fails,
-    /// nothing that depends on the row (events, deliveries) is attempted.
-    recorded: bool,
+    record: Record,
     /// False in metadata-only mode and under an unusable config file.
     reporters_enabled: bool,
     /// `--expected-duration` on the command line asks for the long_run alert
@@ -1044,14 +1054,15 @@ impl Observed<'_> {
     }
 
     fn record_child_pid(&self, pid: u32) {
-        if self.recorded {
+        if self.record == Record::Open {
             let _ = self.state.db.set_child_pid(self.run_id, i64::from(pid));
         }
     }
 
-    /// Events and deliveries hang off the run row and need a usable config.
-    fn can_report(&self) -> bool {
-        self.reporters_enabled && self.recorded
+    /// Events about the result hang off the finished row and need a usable
+    /// config.
+    fn can_report_result(&self) -> bool {
+        self.reporters_enabled && self.record == Record::Finished
     }
 
     fn reporters_for(&self, event: Event) -> Vec<String> {
@@ -1063,17 +1074,23 @@ impl Observed<'_> {
     }
 
     fn finish(&mut self, outcome: &RunOutcome<'_>) {
-        if !self.recorded {
+        if self.record != Record::Open {
             return;
         }
-        if let Err(e) = self.state.db.finish_run(self.run_id, outcome) {
-            let what = match outcome.end {
-                RunEnd::StartFailed { .. } => "start failure",
-                _ => "run result",
-            };
-            warn(format_args!("cannot record {what}: {e}"));
-            self.recorded = false;
-        }
+        let problem = match self.state.db.finish_run(self.run_id, outcome) {
+            Ok(true) => {
+                self.record = Record::Finished;
+                return;
+            }
+            Ok(false) => "its row is gone or already has a result".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let what = match outcome.end {
+            RunEnd::StartFailed { .. } => "start failure",
+            _ => "run result",
+        };
+        warn(format_args!("cannot record {what}: {problem}"));
+        self.record = Record::Unavailable;
     }
 
     /// The child never started: record it and report it as a failure event
@@ -1108,10 +1125,11 @@ impl Observed<'_> {
             &format!("job {} exceeded its expected duration", self.job_id),
             &[("run_id", serde_json::json!(self.run_id))],
         );
-        if self.recorded {
-            let _ = self.state.db.set_long_run_fired(self.run_id);
+        if self.record != Record::Open {
+            return Ok(None);
         }
-        if !self.can_report() {
+        let _ = self.state.db.set_long_run_fired(self.run_id);
+        if !self.reporters_enabled {
             return Ok(None);
         }
         let reporters = self.reporters_for(Event::LongRun);
@@ -1160,7 +1178,7 @@ impl Observed<'_> {
     /// retention stay in inspection/maintenance commands: both can scan
     /// unbounded local state and must not delay a completed cron job.
     fn deliver_events(&self, events_to_send: &[Event], enqueue_only: bool, digest_event_ms: i64) {
-        if !self.can_report() {
+        if !self.can_report_result() {
             return;
         }
         let State { paths, db, oplog } = self.state;
@@ -1320,7 +1338,7 @@ mod tests {
             let id = format!("R{i}");
             db.insert_fixture_run(&RunRow::fixture(&id, "j", RunStatus::Active, 100))
                 .unwrap();
-            db.finish_run(
+            let finished = db.finish_run(
                 &id,
                 &RunOutcome {
                     end,
@@ -1329,8 +1347,8 @@ mod tests {
                     stdout: &CaptureMeta::default(),
                     stderr: &CaptureMeta::default(),
                 },
-            )
-            .unwrap();
+            );
+            assert!(finished.unwrap(), "{end:?}");
             assert_eq!(end.wrapper_exit(), wrapper_exit, "{end:?}");
             let run = db.get_run(&id).unwrap().unwrap();
             let stored = (
@@ -1342,7 +1360,7 @@ mod tests {
                 run.start_error.as_deref(),
             );
             assert_eq!(stored, columns, "{end:?}");
-            assert_eq!(run.end_ms, Some(200));
+            assert_eq!((run.end_ms, run.end_is_detection), (Some(200), false));
         }
     }
 
