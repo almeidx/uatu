@@ -67,12 +67,55 @@ struct DigestModel<'a> {
     successes: Vec<&'a DigestExecutionDetail>,
 }
 
+/// How much of one job summary a digest shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobView {
+    Omitted,
+    WithoutSchedule,
+    Full,
+}
+
 struct DigestSelection {
     base_lines: Vec<bool>,
-    /// `None` omits the job. `Some(false)` drops only its optional schedule.
-    job_schedules: Vec<Option<bool>>,
+    jobs: Vec<JobView>,
     problem_count: usize,
     success_count: usize,
+}
+
+/// A selection and the body it renders to under the cap. After construction
+/// only [`Self::admit`] changes the selection, so the one held always fits.
+struct DigestFit<R> {
+    render: R,
+    selection: DigestSelection,
+    body: String,
+}
+
+impl<R: Fn(&DigestSelection) -> Option<String>> DigestFit<R> {
+    /// `None` when even the starting selection does not fit.
+    fn new(render: R, selection: DigestSelection) -> Option<Self> {
+        let body = render(&selection)?;
+        Some(Self {
+            render,
+            selection,
+            body,
+        })
+    }
+
+    /// Set one part of the selection to `value` if the result still fits;
+    /// otherwise leave the selection as it was. Returns whether it fit.
+    fn admit<T>(&mut self, part: impl Fn(&mut DigestSelection) -> &mut T, value: T) -> bool {
+        let previous = std::mem::replace(part(&mut self.selection), value);
+        match (self.render)(&self.selection) {
+            Some(body) => {
+                self.body = body;
+                true
+            }
+            None => {
+                *part(&mut self.selection) = previous;
+                false
+            }
+        }
+    }
 }
 
 const DIGEST_MAX_FIELD_CHARS: usize = 512;
@@ -307,17 +350,18 @@ fn digest_email_base_lines(ctx: &DigestMsgCtx<'_>) -> Vec<String> {
 fn digest_job_lines(
     job: &DigestJobSummary,
     format: DigestFormat,
-    include_schedule: bool,
+    schedule: Option<&str>,
 ) -> Vec<String> {
+    let schedule = schedule.and_then(|label| digest_text(label, format));
     match format {
-        DigestFormat::Discord => digest_discord_job_lines(job, include_schedule),
-        DigestFormat::Email => digest_email_job_lines(job, include_schedule),
+        DigestFormat::Discord => digest_discord_job_lines(job, schedule),
+        DigestFormat::Email => digest_email_job_lines(job, schedule),
     }
 }
 
 /// Two lines per job: a bold headline carrying the outcome, then the stats as
 /// Discord subtext. The alternation is what makes a long digest scannable.
-fn digest_discord_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec<String> {
+fn digest_discord_job_lines(job: &DigestJobSummary, schedule: Option<String>) -> Vec<String> {
     let format = DigestFormat::Discord;
     let mut headline = format!(
         "{} **{}** · {}",
@@ -350,19 +394,14 @@ fn digest_discord_job_lines(job: &DigestJobSummary, include_schedule: bool) -> V
         latest_stat.push_str(&format!(" ({})", format_duration_ms(duration_ms)));
     }
     stats.push(latest_stat);
-    if include_schedule
-        && let Some(schedule) = latest
-            .schedule_label
-            .as_deref()
-            .and_then(|label| digest_text(label, format))
-    {
+    if let Some(schedule) = schedule {
         stats.push(format!("schedule {schedule}"));
     }
 
     vec![headline, format!("-# {}", stats.join(" · "))]
 }
 
-fn digest_email_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec<String> {
+fn digest_email_job_lines(job: &DigestJobSummary, schedule: Option<String>) -> Vec<String> {
     let format = DigestFormat::Email;
     let duration_line = match job.durations {
         Some(durations) => format!(
@@ -380,10 +419,7 @@ fn digest_email_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec
         digest_time(latest.start_ms, format),
         digest_duration(latest.duration_ms)
     );
-    if include_schedule
-        && let Some(schedule) = &latest.schedule_label
-        && let Some(schedule) = digest_text(schedule, format)
-    {
+    if let Some(schedule) = schedule {
         latest_line.push_str(&format!("; schedule={schedule}"));
     }
 
@@ -428,9 +464,9 @@ fn digest_execution_line(detail: &DigestExecutionDetail, format: DigestFormat) -
 
 fn digest_omissions(ctx: &DigestMsgCtx<'_>, selection: &DigestSelection) -> (u64, u64) {
     let included_jobs = selection
-        .job_schedules
+        .jobs
         .iter()
-        .filter(|schedule| schedule.is_some())
+        .filter(|view| **view != JobView::Omitted)
         .count() as u64;
     let included_executions = selection
         .problem_count
@@ -494,9 +530,11 @@ fn digest_selected_lines(
         .collect::<Vec<_>>();
 
     let mut jobs_started = false;
-    for (job, schedule) in model.jobs.iter().zip(&selection.job_schedules) {
-        let Some(include_schedule) = schedule else {
-            continue;
+    for (job, view) in model.jobs.iter().zip(&selection.jobs) {
+        let schedule = match view {
+            JobView::Omitted => continue,
+            JobView::WithoutSchedule => None,
+            JobView::Full => job.latest.schedule_label.as_deref(),
         };
         if !jobs_started {
             lines.extend(digest_section_header(format, "Jobs", None));
@@ -504,7 +542,7 @@ fn digest_selected_lines(
         } else if matches!(format, DigestFormat::Discord) {
             lines.push(String::new());
         }
-        lines.extend(digest_job_lines(job, format, *include_schedule));
+        lines.extend(digest_job_lines(job, format, schedule));
     }
     if selection.problem_count > 0 {
         lines.extend(digest_section_header(
@@ -565,6 +603,9 @@ fn digest_body_for_selection(
 fn digest_body(ctx: &DigestMsgCtx<'_>, format: DigestFormat, cap: usize) -> String {
     let model = digest_model(ctx.summary);
     let base_lines = digest_base_lines(ctx, format);
+    let render = |selection: &DigestSelection| {
+        digest_body_for_selection(ctx, &model, &base_lines, selection, format, cap)
+    };
 
     // This all-data candidate is attempted only when exact totals prove the
     // already bounded input contains the complete cohort. Large cohorts never
@@ -575,85 +616,64 @@ fn digest_body(ctx: &DigestMsgCtx<'_>, format: DigestFormat, cap: usize) -> Stri
     if input_is_complete {
         let complete = DigestSelection {
             base_lines: vec![true; base_lines.len()],
-            job_schedules: model.jobs.iter().map(|_| Some(true)).collect(),
+            jobs: vec![JobView::Full; model.jobs.len()],
             problem_count: model.problems.len(),
             success_count: model.successes.len(),
         };
-        if let Some(body) =
-            digest_body_for_selection(ctx, &model, &base_lines, &complete, format, cap)
-        {
+        if let Some(body) = render(&complete) {
             return body;
         }
     }
 
-    let mut selection = DigestSelection {
+    let empty = DigestSelection {
         base_lines: vec![false; base_lines.len()],
-        job_schedules: model.jobs.iter().map(|_| None).collect(),
+        jobs: vec![JobView::Omitted; model.jobs.len()],
         problem_count: 0,
         success_count: 0,
     };
     // When even the compact exact-omission footer cannot fit, an empty body is
     // the only representation that both honors the cap and avoids cutting a
     // semantic line in half.
-    if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
+    let Some(mut fit) = DigestFit::new(render, empty) else {
         return String::new();
-    }
+    };
 
     // Global context and totals are more useful than individual execution
     // detail, so admit those lines first. Oversized user-provided fields are
     // skipped as whole lines rather than sliced.
     for index in 0..base_lines.len() {
-        selection.base_lines[index] = true;
-        if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
-            selection.base_lines[index] = false;
-        }
+        fit.admit(|selection| &mut selection.base_lines[index], true);
     }
 
     // A job summary is atomic. Problem jobs are already first in `model.jobs`,
     // followed by job id, so stopping at the first non-fitting summary keeps a
     // deterministic priority prefix.
-    for index in 0..model.jobs.len() {
-        selection.job_schedules[index] = Some(true);
-        let fits_with_schedule =
-            digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_some();
-        if fits_with_schedule {
-            continue;
+    for (index, job) in model.jobs.iter().enumerate() {
+        let mut admit = |view| fit.admit(|selection| &mut selection.jobs[index], view);
+        let admitted = admit(JobView::Full)
+            || (job.latest.schedule_label.is_some() && admit(JobView::WithoutSchedule));
+        if !admitted {
+            break;
         }
-        if model.jobs[index].latest.schedule_label.is_some() {
-            selection.job_schedules[index] = Some(false);
-            if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap)
-                .is_some()
-            {
-                continue;
-            }
-        }
-        selection.job_schedules[index] = None;
-        break;
     }
 
-    for index in 0..model.problems.len() {
-        selection.problem_count = index + 1;
-        if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
-            selection.problem_count = index;
+    for count in 1..=model.problems.len() {
+        if !fit.admit(|selection| &mut selection.problem_count, count) {
             break;
         }
     }
 
     let all_problem_details_available =
         model.problems.len() as u64 == ctx.summary.problem_executions();
-    if all_problem_details_available && selection.problem_count == model.problems.len() {
-        for index in 0..model.successes.len() {
-            selection.success_count = index + 1;
-            if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap)
-                .is_none()
-            {
-                selection.success_count = index;
+    if all_problem_details_available && fit.selection.problem_count == model.problems.len() {
+        for count in 1..=model.successes.len() {
+            if !fit.admit(|selection| &mut selection.success_count, count) {
                 break;
             }
         }
     }
 
-    digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).unwrap_or_default()
+    fit.body
 }
 
 /// Embed title and description.
