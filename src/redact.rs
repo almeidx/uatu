@@ -277,6 +277,15 @@ mod tests {
     }
 
     #[test]
+    fn a_match_at_the_end_of_a_large_block_is_redacted() {
+        let r = Redactor::new(&["hunter2".into()], &[], &[]).unwrap();
+        let clean = "nothing to hide\n".repeat(8192);
+        let block = format!("{clean}pass hunter2\n");
+        let redacted = format!("{clean}pass [REDACTED]\n");
+        assert!(r.redact_lines(block.as_bytes()) == redacted.as_bytes());
+    }
+
+    #[test]
     fn whole_lines_of_a_chunk_are_emitted_together() {
         let mut asm = LineAssembler::new(10);
         let mut emitted: Vec<Vec<u8>> = Vec::new();
@@ -292,7 +301,8 @@ mod tests {
         let mut asm = LineAssembler::new(10);
         let mut emitted: Vec<(Vec<u8>, bool)> = Vec::new();
         let mut emit = |line: &[u8], complete: bool| emitted.push((line.to_vec(), complete));
-        asm.push(b"0123456789", &mut emit);
+        asm.push(b"01234", &mut emit);
+        asm.push(b"56789", &mut emit);
         asm.push(b"abc\nrest", &mut emit);
         asm.finish(&mut emit);
         assert_eq!(
