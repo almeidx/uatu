@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -65,12 +65,26 @@ impl Ring {
             file.write_all(marker.as_bytes())?;
         }
         let (a, b) = self.buf.as_slices();
-        for part in [a, b] {
-            file.write_all(part)?;
-            *stored += part.len() as u64;
-        }
-        Ok(())
+        write_counted(file, a, stored)?;
+        write_counted(file, b, stored)
     }
+}
+
+/// `write_all` that adds what reached the file to `stored`, also when a later
+/// part of `data` fails.
+fn write_counted(file: &mut impl Write, mut data: &[u8], stored: &mut u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                *stored += n as u64;
+                data = &data[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Where the next bytes of a stream that has not degraded go.
@@ -173,12 +187,14 @@ impl Sink {
             Region::Tail(ring) => return ring.push(data),
         };
         let (head, rest) = data.split_at(to_file);
-        if let Err(e) = file.write_all(head) {
+        let mut written = 0;
+        let result = write_counted(file, head, &mut written);
+        self.stored += written;
+        if let Err(e) = result {
             self.phase = Phase::write_failed(e);
-            self.omitted += data.len() as u64;
+            self.omitted += data.len() as u64 - written;
             return;
         }
-        self.stored += head.len() as u64;
         if let Region::Head {
             remaining,
             tail_bytes,
@@ -461,6 +477,27 @@ mod tests {
         assert_eq!(meta.bytes_stored, 0);
         assert_eq!(meta.bytes_omitted, 6);
         assert_eq!(meta.path, None);
+    }
+
+    #[test]
+    fn short_and_interrupted_writes_are_continued() {
+        struct Slow(Vec<u8>, bool);
+        impl Write for Slow {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                self.0.write(&data[..data.len().min(3)])
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut file = Slow(Vec::new(), false);
+        let mut stored = 5;
+        write_counted(&mut file, b"abcdefgh", &mut stored).unwrap();
+        assert_eq!((file.0.as_slice(), stored), (&b"abcdefgh"[..], 13));
     }
 
     #[test]

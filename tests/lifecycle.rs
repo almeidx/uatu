@@ -182,6 +182,38 @@ fn full_capture_mode_stores_everything() {
 }
 
 #[test]
+fn a_write_cut_short_counts_exactly_what_reached_the_file() {
+    use std::os::unix::process::CommandExt;
+    // The limit is in the middle of a line, and the job's pipe is not affected.
+    const LIMIT: u64 = 1 << 20;
+    let env = TestEnv::new();
+    env.write_config("[global]\ncapture_mode = \"full\"\n");
+    let mut cmd = env.cmd(&["run", "--", "seq", "1", "200000"]);
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: LIMIT,
+                rlim_max: LIMIT,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let run = env.latest_run();
+    let stdout = &run["stdout"];
+    let content = std::fs::read(stdout["path"].as_str().unwrap()).unwrap();
+    assert_eq!(content.len() as u64, LIMIT);
+    assert!(out.stdout.starts_with(&content));
+    assert_eq!(stdout["bytes_stored"], LIMIT);
+    assert_eq!(stdout["bytes_omitted"], out.stdout.len() as u64 - LIMIT);
+    let reason = stdout["reason"].as_str().unwrap();
+    assert!(reason.starts_with("capture write error: "), "{reason}");
+}
+
+#[test]
 fn preflight_low_space_degrades_to_metadata_only() {
     let env = TestEnv::new();
     // An impossible threshold forces the preflight to trip.
