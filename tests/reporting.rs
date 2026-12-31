@@ -1458,6 +1458,106 @@ fn inspecting_a_dead_run_under_an_unusable_config_keeps_its_stale_alert() {
 }
 
 #[test]
+fn unusable_config_at_a_missing_path_or_the_default_location_is_not_ignored() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    let env = TestEnv::new();
+    env.run_ok(&["run", "--", "true"]); // create schema
+    insert_dead_active_run(&env, RUN);
+    let missing = env.dir.path().join("no such dir/uatu.toml");
+    let default = env.xdg_config_target();
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, "oops = [").unwrap();
+
+    for (path, flag) in [(&missing, Some(&missing)), (&default, None)] {
+        let run = |args: &[&str]| {
+            let mut cmd = env.cmd_raw(args);
+            cmd.arg("--data-dir").arg(env.state_dir());
+            if let Some(path) = flag {
+                cmd.arg("--config").arg(path);
+            }
+            let out = cmd.output().unwrap();
+            let status = env.db().get_run(RUN).unwrap().unwrap().status;
+            assert_eq!(status.as_str(), "active", "{args:?} with {path:?}");
+            (
+                out.status.code(),
+                String::from_utf8(out.stderr).expect("utf-8 stderr"),
+            )
+        };
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            let (code, err) = run(args);
+            assert_eq!(code, Some(1), "{args:?} with {path:?}: {err}");
+            // The suggested command checks the file that was refused.
+            let hint = err.split('`').nth(1).expect("a suggested command");
+            let hint = hint.replacen("uatu", common::uatu_bin(), 1);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &hint])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("validating {}\n", path.display())
+            );
+        }
+        for args in [&["history"][..], &["show", RUN], &["status"]] {
+            let (code, err) = run(args);
+            assert_eq!(code, Some(0), "{args:?} with {path:?}: {err}");
+            assert!(err.contains("stale-run detection is skipped"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn inspection_marks_dead_runs_stale_without_a_config_file() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    for args in [&["history"][..], &["show", RUN], &["status"]] {
+        let env = TestEnv::new();
+        env.run_ok(&["run", "--", "true"]); // create schema
+        insert_dead_active_run(&env, RUN);
+        let out = env.run_ok(args);
+        assert!(out.stderr.is_empty(), "{args:?}");
+        let status = env.db().get_run(RUN).unwrap().unwrap().status;
+        assert_eq!(status.as_str(), "stale", "{args:?}");
+    }
+}
+
+#[test]
+fn config_warnings_are_printed_and_stop_neither_inspection_nor_maintenance() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    for (config, warning) in [
+        ("typo_key = true\n", "typo_key"),
+        ("[redaction]\nliterals = [1]\n", "[redaction] is invalid"),
+    ] {
+        for args in [
+            &["history"][..],
+            &["show", RUN],
+            &["status"],
+            &["flush"],
+            &["prune"],
+        ] {
+            let env = TestEnv::new();
+            env.run_ok(&["run", "--name", "old-job", "--", "true"]);
+            let old = env.latest_run()["run_id"].as_str().unwrap().to_string();
+            age_all_runs_40_days(&env);
+            insert_dead_active_run(&env, RUN);
+            env.write_config(config);
+
+            let out = env.run_ok(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            if args == ["flush"] {
+                assert_eq!(err, "", "{config}");
+            } else {
+                assert!(err.contains(warning), "{args:?}: {err}");
+            }
+            let stale = env.db().get_run(RUN).unwrap().unwrap().status.as_str() == "stale";
+            assert_eq!(stale, args != ["prune"], "{args:?} with {config}");
+            let pruned = env.db().get_run(&old).unwrap().is_none();
+            let prunes = args == ["flush"] || args == ["prune"];
+            assert_eq!(pruned, prunes, "{args:?} with {config}");
+        }
+    }
+}
+
+#[test]
 fn opportunistic_flush_skips_when_locked_no_double_send() {
     let server = FakeDiscord::start(vec![]);
     let env = TestEnv::new();

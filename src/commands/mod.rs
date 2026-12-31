@@ -136,8 +136,9 @@ impl StateArgs {
             // The first line names the file and the position. The others quote
             // the broken source line, which can hold a webhook URL or password.
             let problem = e.lines().next().unwrap_or(e);
+            let path = loaded.path.unwrap_or_default();
             return Err(format!(
-                "{problem}; nothing was done, see `uatu config validate`"
+                "{problem}; nothing was done, see `uatu config validate --config {path:?}`"
             ));
         }
         let (redactor, state) = self.open_state(&loaded, report)?;
