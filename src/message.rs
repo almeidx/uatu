@@ -3,9 +3,10 @@
 //! messages are built here; digest bodies come from `digest`.
 
 use crate::config::{ReporterRef, SmtpCfg, discord_message_cap, smtp_message_cap};
-use crate::db::RunRow;
+use crate::db::{CaptureMeta, RunRow};
 use crate::digest::{self, DigestMsgCtx};
 use crate::events::Event;
+use crate::redact::Redactor;
 use crate::util::{ellipsize, format_duration_ms, rfc3339};
 
 pub enum Notification<'a> {
@@ -89,9 +90,54 @@ pub struct MsgCtx<'a> {
     host: &'a str,
     /// `Some((event_ms, now_ms))` when this delivery is delayed/retried.
     delayed: Option<(i64, i64)>,
-    /// Redacted output tails for failure notifications (stdout, stderr).
-    snippets: Option<(String, String)>,
+    /// What failure notifications show of the output (stdout, stderr).
+    snippets: Option<(Snippet, Snippet)>,
     output_files: Vec<String>,
+}
+
+/// What a notification shows of one captured stream.
+struct Snippet {
+    /// One redacted line saying that the stored output is not all of it;
+    /// empty when capture did not degrade. A capped capture is not degraded:
+    /// its tail does show the end.
+    gap: String,
+    /// The redacted end of the stored output.
+    tail: String,
+}
+
+impl Snippet {
+    fn new(stream: &str, meta: &CaptureMeta, output_kept: bool, redactor: &Redactor) -> Snippet {
+        let tail = if output_kept {
+            read_tail(meta.path.as_deref())
+        } else {
+            String::new()
+        };
+        let gap = meta.reason.as_deref().map_or_else(String::new, |reason| {
+            // A failed write can leave bytes in the file that were not counted.
+            let what = if tail.is_empty() && meta.bytes_stored == 0 {
+                "not stored"
+            } else {
+                "incomplete, its end may be missing"
+            };
+            let reason = redactor.redact_str(reason);
+            let reason: Vec<&str> = reason.split_whitespace().collect();
+            format!("{stream} {what}: {}", reason.join(" "))
+        });
+        Snippet { gap, tail }
+    }
+
+    /// The gap, laid out by `gap_line`, and the tail, cut to `each` characters
+    /// together. The gap's text gets at most half, so that a long reason does
+    /// not displace the tail.
+    fn fit(&self, each: usize, gap_line: impl Fn(&str) -> String) -> (String, String) {
+        let gap = if self.gap.is_empty() {
+            String::new()
+        } else {
+            gap_line(&ellipsize(&self.gap, each / 2))
+        };
+        let tail = tail_chars(&self.tail, each - gap.chars().count());
+        (gap, tail)
+    }
 }
 
 /// How much of each captured stream is read for a notification; rendering
@@ -113,19 +159,21 @@ fn read_tail(path: Option<&str>) -> String {
 impl<'a> MsgCtx<'a> {
     /// A notification about `run`, with what its stored output contributes:
     /// the redacted tails when `include_tails`, and the output files still on
-    /// disk. Pruned output yields neither.
+    /// disk. Pruned output yields neither, but a stream whose capture degraded
+    /// is still reported as such.
     pub fn for_run(
         run: &'a RunRow,
         event: Event,
         host: &'a str,
         delayed: Option<(i64, i64)>,
         include_tails: bool,
+        redactor: &Redactor,
     ) -> Self {
         let output_kept = run.output_pruned_ms.is_none();
-        let snippets = (include_tails && output_kept).then(|| {
+        let snippets = include_tails.then(|| {
             (
-                read_tail(run.stdout.path.as_deref()),
-                read_tail(run.stderr.path.as_deref()),
+                Snippet::new("stdout", &run.stdout, output_kept, redactor),
+                Snippet::new("stderr", &run.stderr, output_kept, redactor),
             )
         });
         let output_files = [&run.stdout.path, &run.stderr.path]
@@ -217,17 +265,12 @@ fn discord_payload(ctx: &MsgCtx, max_message_chars: Option<usize>) -> serde_json
     if let Some((out, err)) = &ctx.snippets
         && let Some(each) = tail_chars_each(cap, &description, 900)
     {
-        if !out.is_empty() {
-            description.push_str(&format!(
-                "\nstdout (tail):\n```\n{}\n```",
-                tail_chars(out, each)
-            ));
-        }
-        if !err.is_empty() {
-            description.push_str(&format!(
-                "\nstderr (tail):\n```\n{}\n```",
-                tail_chars(err, each)
-            ));
+        for (stream, snippet) in [("stdout", out), ("stderr", err)] {
+            let (gap, tail) = snippet.fit(each, |gap| format!("\n{gap}"));
+            description.push_str(&gap);
+            if !tail.is_empty() {
+                description.push_str(&format!("\n{stream} (tail):\n```\n{tail}\n```"));
+            }
         }
     }
     if !ctx.output_files.is_empty() {
@@ -279,17 +322,13 @@ fn email_message(ctx: &MsgCtx, max_message_chars: Option<usize>) -> (String, Str
     if let Some((out, err)) = &ctx.snippets
         && let Some(each) = tail_chars_each(cap, &body, 4000)
     {
-        if !out.is_empty() {
-            body.push_str(&format!(
-                "\n\n--- stdout (redacted tail) ---\n{}",
-                tail_chars(out, each)
-            ));
-        }
-        if !err.is_empty() {
-            body.push_str(&format!(
-                "\n\n--- stderr (redacted tail) ---\n{}",
-                tail_chars(err, each)
-            ));
+        for (stream, snippet) in [("stdout", out), ("stderr", err)] {
+            // Marked like the header: the text around it is unquoted output.
+            let (gap, tail) = snippet.fit(each, |gap| format!("\n\n--- {gap} ---"));
+            body.push_str(&gap);
+            if !tail.is_empty() {
+                body.push_str(&format!("\n\n--- {stream} (redacted tail) ---\n{tail}"));
+            }
         }
     }
     if !ctx.output_files.is_empty() {
@@ -342,7 +381,7 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     format!("…[{skip} chars truncated]…{tail}")
 }
 
-/// Characters each output tail may take in a message capped at `cap` that
+/// Characters each stream's snippet may take in a message capped at `cap` that
 /// already holds `body`: half of what is left after a reserve for the lines
 /// that follow, at most `max_each`. `None` when too little is left to be
 /// worth showing.
@@ -395,7 +434,16 @@ recipients = ["o@x"]
             event: Event::Failure,
             host: "prod-1",
             delayed: None,
-            snippets: Some((format!("HEAD{}TAIL", "x".repeat(10_000)), "err line".into())),
+            snippets: Some((
+                Snippet {
+                    gap: String::new(),
+                    tail: format!("HEAD{}TAIL", "x".repeat(10_000)),
+                },
+                Snippet {
+                    gap: String::new(),
+                    tail: "err line".into(),
+                },
+            )),
             output_files: vec!["/p/stdout.log".into()],
         };
         let cfg = reporters();
@@ -417,6 +465,63 @@ recipients = ["o@x"]
         );
         assert!(!desc.contains("HEAD"), "the tail is what is kept: {desc}");
         assert!(desc.contains("```\nerr line\n```"), "{desc}");
+    }
+
+    #[test]
+    fn gap_line_takes_its_room_from_the_tail_at_every_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stdout.log");
+        std::fs::write(&path, format!("{}LAST", "x".repeat(10_000))).unwrap();
+        let run = |reason: Option<String>| {
+            let stream = CaptureMeta {
+                path: Some(path.to_string_lossy().into_owned()),
+                bytes_stored: 10_004,
+                reason,
+                ..CaptureMeta::default()
+            };
+            RunRow {
+                stdout: stream.clone(),
+                stderr: stream,
+                ..sample_run()
+            }
+        };
+        // As long as a path can get, and over several lines.
+        let reason = format!("cannot\nwrite\r\n\t{}", "/dir".repeat(1_000));
+        let (run, whole) = (run(Some(reason)), run(None));
+        fn alert(run: &RunRow) -> MsgCtx<'_> {
+            MsgCtx::for_run(run, Event::Failure, "h", None, true, &Redactor::empty())
+        }
+        let (degraded, whole) = (alert(&run), alert(&whole));
+        let mut with_tail = 0;
+        // Output starts to fit between 400 and 600 characters.
+        for cap in (0..=700).chain([3_500, 4_096, 20_000]) {
+            let discord = |ctx| {
+                let payload = discord_payload(ctx, Some(cap));
+                let description = payload["embeds"][0]["description"].as_str();
+                description.unwrap().to_string()
+            };
+            let email = |ctx| email_message(ctx, Some(cap)).1;
+            for (got, before) in [
+                (discord(&degraded), discord(&whole)),
+                (email(&degraded), email(&whole)),
+            ] {
+                assert_eq!(got.chars().count(), before.chars().count(), "cap {cap}");
+                let Some(fields) = before.find("stdout (") else {
+                    assert_eq!(got, before, "cap {cap}: no room for output");
+                    continue;
+                };
+                with_tail += 1;
+                // Everything before the output, without the header's markup.
+                let fields = before[..fields].trim_end_matches(['-', ' ', '\n']);
+                let rest = got.strip_prefix(fields).expect("every field is kept");
+                let at = |what| rest.find(what).unwrap_or_else(|| panic!("{what}: {got}"));
+                assert!(at("stdout incomplete") < at("LAST"), "cap {cap}: {got}");
+                assert!(at("LAST") < at("stderr incomplete"), "cap {cap}: {got}");
+                assert_eq!(rest.matches("LAST").count(), 2, "cap {cap}: {got}");
+                assert!(!rest.contains("cannot\n"), "one line: {got}");
+            }
+        }
+        assert!(with_tail > 200, "{with_tail}");
     }
 
     #[test]

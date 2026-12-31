@@ -171,6 +171,181 @@ webhook_url = "{}"
     assert!(!desc.contains("noisy"), "{desc}");
 }
 
+/// Failure alerts through both reporters, with `global` settings in front.
+fn both_reporters_config(global: &str, discord: &FakeDiscord, smtp: &FakeSmtp) -> String {
+    format!(
+        r#"
+[global]
+{global}
+[notify]
+events = ["failure"]
+reporters = ["discord.d", "smtp.s"]
+[reporters.discord.d]
+webhook_url = "{}"
+[reporters.smtp.s]
+host = "127.0.0.1"
+port = {}
+tls = "none"
+from = "uatu@test.example"
+recipients = ["ops@test.example"]
+"#,
+        discord.url(),
+        smtp.addr.port()
+    )
+}
+
+fn last_description(server: &FakeDiscord) -> String {
+    let embed = server.embed(server.hit_count() - 1);
+    embed["description"].as_str().unwrap().to_string()
+}
+
+fn last_email(server: &FakeSmtp) -> String {
+    server.last_message_decoded().replace("\r\n", "\n")
+}
+
+/// More than uatu may write to a file in `run_with_failing_stdout_capture`.
+const MANY_LINES: &str = "seq 1 100000";
+
+/// Run a job whose stdout, printed by `print`, outgrows the largest file uatu
+/// may write, so that capture fails in the middle of it.
+fn run_with_failing_stdout_capture(env: &TestEnv, print: &str) {
+    use std::os::unix::process::CommandExt;
+    let job = &format!("{print}; echo oops >&2; exit 1");
+    let mut cmd = env.cmd(&["run", "--name", "cut", "--", "sh", "-c", job]);
+    unsafe {
+        cmd.pre_exec(|| {
+            // Half a MiB leaves room for the database.
+            let limit = libc::rlimit {
+                rlim_cur: 512 * 1024,
+                rlim_max: 512 * 1024,
+            };
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.len() > 512 * 1024, "passthrough is whole");
+}
+
+#[test]
+fn failure_alert_says_that_the_tail_is_not_the_end() {
+    let (discord, smtp) = (FakeDiscord::start(vec![]), FakeSmtp::start());
+    let env = TestEnv::new();
+    let config = both_reporters_config("capture_mode = \"full\"", &discord, &smtp);
+    env.write_config(&config);
+    run_with_failing_stdout_capture(&env, MANY_LINES);
+
+    let gap = "stdout incomplete, its end may be missing: \
+               capture write error: File too large (os error 27)";
+    let desc = last_description(&discord);
+    assert!(
+        desc.contains(&format!("\n{gap}\nstdout (tail):\n```\n")),
+        "{desc}"
+    );
+    assert!(
+        desc.contains("```\nstderr (tail):\n```\noops\n"),
+        "a whole stream has no such line: {desc}"
+    );
+    assert!(!desc.contains("100000"), "{desc}");
+    let mail = last_email(&smtp);
+    assert!(
+        mail.contains(&format!(
+            "\n\n--- {gap} ---\n\n--- stdout (redacted tail) ---\n"
+        )),
+        "{mail}"
+    );
+    assert!(!mail.contains("stderr incomplete"), "{mail}");
+
+    // One line, of which a part reaches the file before the write fails: it
+    // may count as nothing stored, but there is a tail to warn about.
+    run_with_failing_stdout_capture(&env, "head -c 600000 /dev/zero | tr '\\0' x");
+    let desc = last_description(&discord);
+    assert!(
+        desc.contains(&format!("\n{gap}\nstdout (tail):\n```\n")),
+        "{desc}"
+    );
+
+    // The user's choice to send no output covers what is said about it.
+    env.write_config(&config.replace("[notify]", "[notify]\nfailure_output = false"));
+    run_with_failing_stdout_capture(&env, MANY_LINES);
+    assert_eq!((discord.hit_count(), smtp.message_count()), (3, 3));
+    for sent in [last_description(&discord), last_email(&smtp)] {
+        assert!(!sent.contains("incomplete"), "{sent}");
+    }
+}
+
+#[test]
+fn failure_alert_says_why_there_is_no_output() {
+    let (discord, smtp) = (FakeDiscord::start(vec![]), FakeSmtp::start());
+    let env = TestEnv::new();
+    let fail = |job| {
+        let (code, _, _) =
+            env.run_code(&["run", "--name", job, "--", "sh", "-c", "echo x; exit 1"]);
+        assert_eq!(code, 1);
+    };
+    let assert_sent = |reason: &str| {
+        let desc = last_description(&discord);
+        assert!(
+            desc.ends_with(&format!(
+                "\nstdout not stored: {reason}\nstderr not stored: {reason}"
+            )),
+            "{desc}"
+        );
+        let mail = last_email(&smtp);
+        assert!(
+            mail.contains(&format!(
+                "\n\n--- stdout not stored: {reason} ---\n\n--- stderr not stored: {reason} ---"
+            )),
+            "{mail}"
+        );
+    };
+
+    let config = both_reporters_config("min_free_bytes = \"1000000GB\"", &discord, &smtp);
+    env.write_config(&config);
+    fail("low-space");
+    assert_sent("preflight: low free space");
+
+    // A file where the job's output directory belongs stops root as well.
+    std::fs::write(env.state_dir().join("output").join("blocked"), "").unwrap();
+    let config = both_reporters_config("", &discord, &smtp);
+    env.write_config(&format!(
+        "{config}\n[redaction]\nliterals = [\"output dir\"]\n"
+    ));
+    fail("blocked");
+    assert_sent("cannot create [REDACTED]: Not a directory (os error 20)");
+}
+
+#[test]
+fn delayed_alert_after_pruning_still_names_the_gap() {
+    let discord = FakeDiscord::start(vec![Behavior::Status(500)]);
+    let smtp = FakeSmtp::start();
+    let env = TestEnv::new();
+    let config = both_reporters_config("capture_mode = \"full\"", &discord, &smtp);
+    env.write_config(&format!("{config}\n[retention]\nmax_bytes = \"1KB\"\n"));
+    run_with_failing_stdout_capture(&env, MANY_LINES);
+    env.run_ok(&["prune"]);
+    assert!(!env.latest_run()["output_pruned_at"].is_null());
+    env.sql()
+        .execute("UPDATE deliveries SET next_attempt_ms = 0", [])
+        .unwrap();
+    env.run_ok(&["flush"]);
+
+    assert_eq!(discord.hit_count(), 2);
+    let desc = last_description(&discord);
+    assert!(desc.contains("DELAYED NOTIFICATION"), "{desc}");
+    assert!(
+        desc.ends_with(
+            "\nstdout incomplete, its end may be missing: \
+             capture write error: File too large (os error 27)"
+        ),
+        "{desc}"
+    );
+}
+
 #[test]
 fn timeout_reports_as_failure_event_with_detail_orange() {
     let server = FakeDiscord::start(vec![]);
