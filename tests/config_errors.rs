@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
@@ -451,11 +451,15 @@ fn the_suggested_command_works_for_every_file_name() {
         b"line\nbreak",
         b"\x1b[31m%s'",
         b"not \xff utf-8",
+        b"-dash",
     ] {
         let path = env.dir.path().join(OsStr::from_bytes(name));
         std::fs::write(&path, "oops = [").unwrap();
         let mut flush = env.cmd(&["flush"]);
-        let out = flush.arg("--config").arg(&path).output().unwrap();
+        let mut flag = OsString::from("--config=");
+        // Relative, so that the name can start with a dash.
+        flag.push(OsStr::from_bytes(name));
+        let out = flush.arg(flag).current_dir(&env.dir).output().unwrap();
         let err = text(out.stderr);
         assert_eq!(err.lines().count(), 1, "{err}");
         assert!(!err.trim_end().contains(char::is_control), "{err:?}");
@@ -463,11 +467,12 @@ fn the_suggested_command_works_for_every_file_name() {
         let hint = hint.trim_end().strip_suffix('`').unwrap();
         let out = Command::new("sh")
             .args(["-c", &format!("{} {hint}", common::uatu_bin())])
+            .current_dir(&env.dir)
             .output()
             .unwrap();
         assert_eq!(
             text(out.stdout),
-            format!("validating {}\n", path.display()),
+            format!("validating {}\n", String::from_utf8_lossy(name)),
             "{hint}"
         );
         assert!(text(out.stderr).contains("invalid TOML"), "{hint}");
@@ -565,4 +570,18 @@ fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
         )
         .unwrap();
     assert_eq!(queued, 1);
+}
+
+#[test]
+fn a_path_does_not_break_the_message_about_it() {
+    let env = TestEnv::new();
+    env.run_ok(&["run", "--", "true"]);
+    for args in [&["flush"][..], &["history"], &["config", "validate"]] {
+        let mut cmd = env.cmd(args);
+        let out = cmd.args(["--config", "/no\nfile"]).output().unwrap();
+        let err = text(out.stderr);
+        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+        assert!(err.contains("cannot read config"), "{args:?}: {err}");
+        assert!(err.contains(r"/no\nfile"), "{args:?}: {err}");
+    }
 }

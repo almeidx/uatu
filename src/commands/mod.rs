@@ -138,7 +138,7 @@ impl StateArgs {
         if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
             let path = loaded.path.unwrap_or_default();
             return Err(format!(
-                "{e}; nothing was done, see `uatu config validate --config {}`",
+                "{e}; nothing was done, see `uatu config validate --config={}`",
                 shell_word(&path)
             ));
         }

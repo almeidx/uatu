@@ -46,6 +46,7 @@ mod tests {
             ("/etc/uatu.toml", "/etc/uatu.toml", "'/etc/uatu.toml'"),
             ("/a b/हिन्दी", "/a b/हिन्दी", "'/a b/हिन्दी'"),
             ("/it's $HOME", "/it's $HOME", r"'/it'\''s $HOME'"),
+            ("/a\\n\nb", r#""/a\\n\nb""#, r#""$(printf '/a\134n\012b')""#),
             ("/a\nb", r#""/a\nb""#, r#""$(printf '/a\012b')""#),
             (
                 "/\u{1b}%-'",
