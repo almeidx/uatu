@@ -242,25 +242,34 @@ pub fn rfc3339(ms: i64) -> String {
 /// arrive has no gap.
 static STDOUT_FAILURE: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
 
-/// Stdout for everything but `uatu run`. A write never fails here, because a
-/// command must finish its work whatever happens to its output;
-/// [`finish_stdout`] reports the failure at the end.
+/// Stdout for everything but `uatu run`. After a failed write every later one
+/// fails too. [`out!`] ignores that, because a command must finish its work
+/// whatever happens to its output; [`finish_stdout`] reports it at the end.
 pub struct Stdout;
+
+impl Stdout {
+    fn attempt(
+        write: impl FnOnce(&mut std::io::Stdout) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if stdout_failure().is_none() {
+            note_stdout(write(&mut std::io::stdout()));
+        }
+        stdout_failure().map_or(Ok(()), |e| Err(e.kind().into()))
+    }
+}
 
 impl Write for Stdout {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if STDOUT_FAILURE.get().is_none() {
-            note_stdout(std::io::stdout().write_all(bytes));
-        }
-        Ok(bytes.len())
+        Stdout::attempt(|out| out.write_all(bytes)).map(|()| bytes.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        if STDOUT_FAILURE.get().is_none() {
-            note_stdout(std::io::stdout().flush());
-        }
-        Ok(())
+        Stdout::attempt(|out| out.flush())
     }
+}
+
+pub fn stdout_failure() -> Option<&'static std::io::Error> {
+    STDOUT_FAILURE.get()
 }
 
 /// Remember the result of a write to stdout for [`finish_stdout`].
@@ -275,7 +284,7 @@ pub fn note_stdout(written: std::io::Result<()>) {
 /// it wanted, so that is no failure.
 pub fn finish_stdout() -> Result<(), String> {
     let _ = Stdout.flush();
-    match STDOUT_FAILURE.get() {
+    match stdout_failure() {
         Some(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
             Err(format!("cannot write to stdout: {e}"))
         }

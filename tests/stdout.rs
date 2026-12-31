@@ -11,6 +11,9 @@ use std::time::Duration;
 const DISK_FULL: &str =
     "uatu: error: cannot write to stdout: No space left on device (os error 28)\n";
 
+const PIPE_FULL: &str = "uatu: error: cannot write to stdout: \
+     Resource temporarily unavailable (os error 11)";
+
 fn full_disk() -> Stdio {
     std::fs::OpenOptions::new()
         .write(true)
@@ -30,6 +33,35 @@ fn small_pipe() -> (PipeReader, PipeWriter, usize) {
     // Rounded up to one page.
     let size = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETPIPE_SZ, 1) };
     (reader, writer, usize::try_from(size).expect("pipe size"))
+}
+
+/// A non-blocking pipe that takes only `room` more bytes, and how many bytes
+/// it already holds.
+fn pipe_with_room(room: usize) -> (PipeReader, PipeWriter, usize) {
+    let (reader, mut writer, size) = small_pipe();
+    let held = size - room;
+    writer.write_all(&vec![b'.'; held]).unwrap();
+    set_nonblocking(&writer);
+    (reader, writer, held)
+}
+
+fn set_nonblocking(fd: &impl AsRawFd) {
+    let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_eq!(set, 0);
+}
+
+/// Exit code of a child that must end by itself.
+fn ends(child: &mut std::process::Child) -> Option<i32> {
+    let mut status = None;
+    if !common::wait_until(Duration::from_secs(10), || {
+        status = child.try_wait().unwrap();
+        status.is_some()
+    }) {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("uatu goes on without a stdout");
+    }
+    status.unwrap().code()
 }
 
 /// Exit code and stderr of `cmd` with that stdout.
@@ -100,19 +132,177 @@ fn every_command_reports_a_full_disk_and_ignores_a_closed_reader() {
 }
 
 #[test]
-fn a_failed_command_reports_only_its_own_error() {
+fn a_long_last_line_is_printed_whole() {
     let env = TestEnv::new();
-    let target = env.dir.path().join("taken");
-    // The backup of the existing config cannot be written, after the wizard
-    // has printed several lines.
-    std::fs::write(&target, "").unwrap();
-    std::fs::create_dir(env.dir.path().join("taken.bak")).unwrap();
-    let mut cmd = env.cmd_raw(&["config", "wizard", "--config", target.to_str().unwrap()]);
-    cmd.stdin(Stdio::null());
-    let (code, err) = run_with(cmd, full_disk());
+    // More than fits into the buffer that stdout keeps for an open line.
+    let line = "x".repeat(5000);
+    env.run_ok(&["run", "--", "printf", "a\\n%s", &line]);
+    let run_id = env.latest_run()["run_id"].as_str().unwrap().to_string();
+    let out = env.run_ok(&["show", &run_id, "--stdout"]).stdout;
+    assert!(out.ends_with(format!("--- stdout ---\na\n{line}").as_bytes()));
+}
+
+#[test]
+fn the_wizard_writes_nothing_once_its_questions_are_not_shown() {
+    for config in [None, Some("[jobs.a]\ntimeout = \"1h\"\n"), Some("[broken")] {
+        // Answers that would save the config, and answers that never end.
+        for (input, stdout, error) in [
+            ("", full_disk(), "No space left on device (os error 28)"),
+            ("", closed_pipe(), "Broken pipe (os error 32)"),
+            ("x", full_disk(), "No space left on device (os error 28)"),
+            ("x", closed_pipe(), "Broken pipe (os error 32)"),
+        ] {
+            let env = TestEnv::new();
+            if let Some(config) = config {
+                env.write_config(config);
+            }
+            let (code, err) = wizard_on_endless_input(&env, input, stdout);
+            assert_eq!(code, Some(1), "{input:?} {config:?}");
+            assert!(
+                err.ends_with(&format!(
+                    "uatu: error: cannot write to stdout: {error}; no changes written\n"
+                )),
+                "{err}"
+            );
+            assert_eq!(err.matches("uatu: error:").count(), 1, "{err}");
+            assert_untouched(&env, config);
+        }
+    }
+}
+
+/// `config wizard` for the config of `env`, answered with `line` for ever.
+fn wizard_on_endless_input(env: &TestEnv, line: &str, stdout: Stdio) -> (Option<i32>, String) {
+    let mut yes = Command::new("yes")
+        .arg(line)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let target = env.config_path();
+    let mut child = env
+        .cmd_raw(&["config", "wizard", "--config", target.to_str().unwrap()])
+        .stdin(yes.stdout.take().unwrap())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let code = ends(&mut child);
+    yes.wait().unwrap(); // its reader is gone
+    let mut err = String::new();
+    child.stderr.unwrap().read_to_string(&mut err).unwrap();
+    (code, err)
+}
+
+fn assert_untouched(env: &TestEnv, config: Option<&str>) {
+    let saved = std::fs::read_to_string(env.config_path()).ok();
+    assert_eq!(saved.as_deref(), config);
+    let files = std::fs::read_dir(env.dir.path()).unwrap().count();
+    assert_eq!(files, usize::from(config.is_some()), "no backup either");
+}
+
+#[test]
+fn the_wizard_ends_when_its_reader_leaves_half_way() {
+    let env = TestEnv::new();
+    let (reader, writer, _) = small_pipe();
+    let reading = std::thread::spawn(move || {
+        let mut line = String::new();
+        BufReader::with_capacity(1, reader)
+            .read_line(&mut line)
+            .unwrap();
+        line
+    });
+    let (code, err) = wizard_on_endless_input(&env, "x", writer.into());
+    assert_eq!(reading.join().unwrap(), "uatu interactive configuration\n");
     assert_eq!(code, Some(1));
-    assert!(err.starts_with("uatu: error: cannot back up "), "{err}");
-    assert_eq!(err.lines().count(), 1, "{err}");
+    assert_eq!(
+        err,
+        "uatu: error: cannot write to stdout: Broken pipe (os error 32); no changes written\n"
+    );
+    assert_untouched(&env, None);
+}
+
+/// Both ends of a new terminal: what is written to the second can be read from
+/// the first.
+fn terminal() -> (std::fs::File, std::fs::File) {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0);
+    let file = |fd| unsafe { std::fs::File::from_raw_fd(fd) };
+    (file(master), file(slave))
+}
+
+#[test]
+fn the_terminal_wizard_ends_when_stdout_fails() {
+    let env = TestEnv::new();
+    let config = "[jobs.a]\ntimeout = \"1h\"\n";
+    env.write_config(config);
+    let (mut screen, tty) = terminal();
+    // A terminal that refuses output, like one stopped with Ctrl-S.
+    let (_stopped_screen, stopped) = terminal();
+    assert_eq!(
+        unsafe { libc::tcflow(stopped.as_raw_fd(), libc::TCOOFF) },
+        0
+    );
+    set_nonblocking(&stopped);
+
+    let target = env.config_path();
+    let mut child = env
+        .cmd_raw(&["config", "wizard", "--config", target.to_str().unwrap()])
+        .stdin(tty.try_clone().unwrap())
+        .stdout(stopped)
+        .stderr(tty)
+        .spawn()
+        .unwrap();
+    let code = ends(&mut child);
+    let mut shown = [0; 4096];
+    let n = screen.read(&mut shown).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shown[..n]),
+        format!("{PIPE_FULL}; no changes written\r\n")
+    );
+    assert_eq!(code, Some(1));
+    assert_untouched(&env, Some(config));
+}
+
+#[test]
+fn the_wizard_finishes_saving_when_stdout_fails_after_the_last_question() {
+    let env = TestEnv::new();
+    let discord = FakeDiscord::start(vec![]);
+    let original = format!(
+        "# kept in the backup\n[reporters.discord.one]\nwebhook_url = \"{}\"\n",
+        discord.url()
+    );
+    let answers = env.dir.path().join("answers");
+    std::fs::write(&answers, "6\ny\n").unwrap();
+    let wizard = || {
+        env.write_config(&original);
+        let target = env.config_path();
+        let mut cmd = env.cmd_raw(&["config", "wizard", "--config", target.to_str().unwrap()]);
+        cmd.stdin(std::fs::File::open(&answers).unwrap());
+        cmd
+    };
+    let whole = String::from_utf8(wizard().output().unwrap().stdout).unwrap();
+    let saved = std::fs::read(env.config_path()).unwrap();
+    assert_ne!(saved, original.as_bytes());
+    assert_eq!(discord.hit_count(), 1);
+    std::fs::remove_file(env.dir.path().join("uatu.toml.bak")).unwrap();
+
+    let questions = whole.find("Backed up").unwrap();
+    let (_reader, writer, _) = pipe_with_room(questions);
+    let (code, err) = run_with(wizard(), writer);
+    assert_eq!((code, err), (Some(1), format!("{PIPE_FULL}\n")));
+    assert_eq!(std::fs::read(env.config_path()).unwrap(), saved);
+    let backup = std::fs::read_to_string(env.dir.path().join("uatu.toml.bak")).unwrap();
+    assert_eq!(backup, original);
+    assert_eq!(discord.hit_count(), 2, "the test is sent");
 }
 
 #[test]
@@ -161,6 +351,10 @@ fn output_that_stops_fitting_is_cut_once_and_reported() {
     // stdout until uatu flushes it.
     env.run_ok(&["run", "--name", "job", "--", "printf", "a\\nlast"]);
     let run_id = env.latest_run()["run_id"].as_str().unwrap().to_string();
+    // Adds a fixed line that is longer than the one after it.
+    env.sql()
+        .execute("UPDATE runs SET timeout_fired = 1", [])
+        .unwrap();
     let quit = env.dir.path().join("quit");
     std::fs::write(&quit, "7\n").unwrap();
     let show = || env.cmd(&["show", &run_id, "--stdout"]);
@@ -182,13 +376,7 @@ fn output_that_stops_fitting_is_cut_once_and_reported() {
         let mut start = 0;
         for line in whole.split_inclusive('\n') {
             let end = start + line.len();
-            let (mut reader, mut writer, size) = small_pipe();
-            let held = size - (end - 1);
-            writer.write_all(&vec![b'.'; held]).unwrap();
-            assert_eq!(
-                unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
-                0
-            );
+            let (mut reader, writer, held) = pipe_with_room(end - 1);
             let (code, err) = run_with(cmd(), writer);
             let mut got = Vec::new();
             reader.read_to_end(&mut got).unwrap();
@@ -199,11 +387,8 @@ fn output_that_stops_fitting_is_cut_once_and_reported() {
                 "cut in {line:?}, got {got}"
             );
             assert_eq!(code, Some(1), "cut in {line:?}");
-            assert_eq!(
-                err,
-                "uatu: error: cannot write to stdout: \
-                 Resource temporarily unavailable (os error 11)\n"
-            );
+            assert!(err.starts_with(PIPE_FULL), "{err}");
+            assert_eq!(err.lines().count(), 1, "{err}");
             start = end;
         }
     }
@@ -238,22 +423,6 @@ fn work_is_finished_on_an_unwritable_stdout() {
         assert_eq!(run_with(init, stdout()), expected);
         let template = std::fs::read(&target).unwrap();
         assert_eq!(template, env.run_ok(&["init", "--stdout"]).stdout);
-
-        // Answers every question, saves over the template, and sends a test.
-        let script = env.dir.path().join("answers");
-        std::fs::write(
-            &script,
-            format!("1\n1\ndefault\n{}\nn\n3\n6\ny\n", discord.url()),
-        )
-        .unwrap();
-        let mut wizard = env.cmd_raw(&["config", "wizard", "--config", path]);
-        wizard.stdin(std::fs::File::open(&script).unwrap());
-        assert_eq!(run_with(wizard, stdout()), expected);
-        let saved = std::fs::read_to_string(&target).unwrap();
-        assert!(saved.contains(&discord.url()), "{saved}");
-        let backup = std::fs::read(env.dir.path().join("new.toml.bak")).unwrap();
-        assert_eq!(backup, template);
-        assert_eq!(discord.hit_count(), 3, "the wizard sends its test");
     }
 }
 

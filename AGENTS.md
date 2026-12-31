@@ -59,7 +59,8 @@ use in-process fake Discord/SMTP servers).
   use `db::StateError`.
 - Command output goes through `util::outln!`, never `println!`, which panics
   when stdout is unwritable. A closed reader is normal and changes nothing;
-  any other write error is reported by `main` after the work is done.
+  any other write error is reported by `main` after the work is done. Only the
+  wizard stops: it must not take answers to questions that nobody saw.
 - A closed vocabulary (run status, event, digest period, capture mode, ...)
   is declared once with `util::string_enum!`; never match on its string
   names elsewhere.

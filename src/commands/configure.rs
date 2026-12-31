@@ -10,6 +10,8 @@
 //!
 //! This command writes config and (only when the user opts in at the end)
 //! sends test notifications. It never opens run state or touches the database.
+//! When stdout fails, it asks nothing more and writes nothing; once the config
+//! is being saved, it finishes.
 
 use std::fmt::Display;
 use std::io;
@@ -26,7 +28,9 @@ use crate::identity::{SLUG_PATTERN, valid_slug};
 use crate::prompt::{self, LinePrompt, PromptError, PromptResult, TermUi, Ui};
 use crate::redact::Redactor;
 use crate::state;
-use crate::util::{Stdout, outln, parse_bytes, parse_duration, parse_env_assignment, warn};
+use crate::util::{
+    Stdout, outln, parse_bytes, parse_duration, parse_env_assignment, stdout_failure, warn,
+};
 
 #[derive(clap::Args)]
 pub struct WizardArgs {
@@ -90,7 +94,13 @@ pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
             outln!("\nCancelled — no changes written.");
             return Ok(0);
         }
-        Err(PromptError::Io(e)) => return Err(format!("input error: {e}")),
+        // Nobody can answer a question that is not shown.
+        Err(PromptError::Io(e)) => {
+            return Err(match stdout_failure() {
+                Some(e) => format!("cannot write to stdout: {e}; no changes written"),
+                None => format!("input error: {e}"),
+            });
+        }
     };
 
     let send_test = match outcome {
