@@ -130,6 +130,21 @@ fn interruption_forwards_term_records_and_enqueues_only() {
 }
 
 #[test]
+fn killed_child_is_logged_without_an_exit_code() {
+    let env = TestEnv::new();
+    let (code, _, _) = env.run_code(&["run", "--", "sh", "-c", "kill -9 $$"]);
+    assert_eq!(code, 137);
+    let oplog = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
+    let finished: serde_json::Value = oplog
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .find(|entry: &serde_json::Value| entry["event"] == "run_finished")
+        .unwrap();
+    assert_eq!(finished["status"], "failure");
+    assert_eq!(finished.get("exit_code"), Some(&serde_json::Value::Null));
+}
+
+#[test]
 fn capped_capture_head_marker_tail() {
     let env = TestEnv::new();
     env.write_config(
@@ -296,6 +311,25 @@ regex = ["[unclosed"]
         .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
         .unwrap();
     assert_eq!(n, 0, "nothing queued either");
+}
+
+#[test]
+fn long_run_with_invalid_redaction_is_marked_but_alerts_nothing() {
+    let server = FakeDiscord::start(vec![]);
+    let env = TestEnv::new();
+    env.write_config(&format!(
+        "[redaction]\nregex = [\"[unclosed\"]\n{}",
+        discord_config(&server.url(), r#"["long_run"]"#)
+    ));
+    let args = ["run", "--expected-duration", "50ms", "--", "sleep", "0.5"];
+    assert_eq!(env.run_code(&args).0, 0);
+    assert_eq!(env.latest_run()["long_run_fired"], true);
+    let deliveries: i64 = env
+        .sql()
+        .query_row("SELECT COUNT(*) FROM deliveries", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(deliveries, 0);
+    assert_eq!(server.hit_count(), 0);
 }
 
 #[test]
