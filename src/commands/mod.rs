@@ -5,6 +5,8 @@
 //! Error policy: `run` warns and degrades (it must never fail the job) and
 //! returns the exit code itself; every other command returns `Err(message)`
 //! for failures, which `main` prints as `uatu: error: …` with exit code 1.
+//! What they print goes through `util::outln!`, so that an unwritable stdout
+//! never stops their work and `main` can report it afterwards.
 
 pub mod configure;
 pub mod cron;

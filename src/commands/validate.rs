@@ -9,7 +9,7 @@ use crate::commands::CmdResult;
 use crate::config::{self, SmtpTls};
 use crate::events::Event;
 use crate::identity;
-use crate::util::{format_duration_ms, stderr_line};
+use crate::util::{format_duration_ms, outln, stderr_line};
 
 #[derive(clap::Args)]
 pub struct ValidateArgs {
@@ -24,7 +24,7 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
             config::CONFIG_SEARCH_ORDER
         ));
     };
-    println!("validating {}", path.display());
+    outln!("validating {}", path.display());
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
@@ -170,23 +170,23 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     }
 
     for e in &errors {
-        println!("error: {e}");
+        outln!("error: {e}");
     }
     for w in &warnings {
-        println!("warning: {w}");
+        outln!("warning: {w}");
     }
     for n in &notes {
-        println!("note: {n}");
+        outln!("note: {n}");
     }
     if errors.is_empty() {
-        println!(
+        outln!(
             "config OK ({} reporter(s), {} job(s))",
             cfg.discord.len() + cfg.smtp.len(),
             cfg.jobs.len()
         );
         Ok(0)
     } else {
-        println!("config INVALID: {} error(s)", errors.len());
+        outln!("config INVALID: {} error(s)", errors.len());
         Ok(1)
     }
 }

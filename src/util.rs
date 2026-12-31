@@ -1,6 +1,6 @@
 //! Shared leaf helpers: the `uatu:` stderr diagnostics convention, the
 //! `string_enum!` vocabulary macro, duration / byte-size parsing and
-//! formatting, and timestamp helpers.
+//! formatting, timestamp helpers, and command output on stdout.
 //!
 //! Formats: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
@@ -237,6 +237,68 @@ pub fn rfc3339(ms: i64) -> String {
         Err(_) => format!("<invalid timestamp {ms}>"),
     }
 }
+
+/// The first failed write to stdout. Later output is dropped, so what did
+/// arrive has no gap.
+static STDOUT_FAILURE: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
+
+/// Stdout for everything but `uatu run`. A write never fails here, because a
+/// command must finish its work whatever happens to its output;
+/// [`finish_stdout`] reports the failure at the end.
+pub struct Stdout;
+
+impl Write for Stdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if STDOUT_FAILURE.get().is_none() {
+            note_stdout(std::io::stdout().write_all(bytes));
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if STDOUT_FAILURE.get().is_none() {
+            note_stdout(std::io::stdout().flush());
+        }
+        Ok(())
+    }
+}
+
+/// Remember the result of a write to stdout for [`finish_stdout`].
+pub fn note_stdout(written: std::io::Result<()>) {
+    if let Err(e) = written {
+        // Only the first failure counts.
+        let _ = STDOUT_FAILURE.set(e);
+    }
+}
+
+/// Whether the output arrived. A reader that left early (`| head -1`) has what
+/// it wanted, so that is no failure.
+pub fn finish_stdout() -> Result<(), String> {
+    let _ = Stdout.flush();
+    match STDOUT_FAILURE.get() {
+        Some(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write to stdout: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `print!` to [`Stdout`]: the one from std panics when the write fails.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!($crate::util::Stdout, $($arg)*);
+    }};
+}
+pub(crate) use out;
+
+/// `println!` to [`Stdout`], see [`out!`].
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        $crate::util::out!("{}\n", format_args!($($arg)*))
+    };
+}
+pub(crate) use outln;
 
 #[cfg(test)]
 mod tests {

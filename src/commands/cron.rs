@@ -1,9 +1,8 @@
 //! `uatu cron example`: crontab lines ready to paste.
 
-use std::io::Write;
-
 use crate::commands::CmdResult;
 use crate::identity;
+use crate::util::outln;
 
 #[derive(clap::Args)]
 pub struct CronExampleArgs {
@@ -29,9 +28,7 @@ pub fn cmd_cron_example(args: CronExampleArgs) -> CmdResult {
     } else {
         "-- /usr/local/bin/backup"
     };
-    // A closed stdout (`uatu cron example | head -1`) is not an error.
-    let _ = writeln!(
-        std::io::stdout(),
+    outln!(
         "# uatu cron examples — copy into `crontab -e`.
 # cron runs with a minimal PATH (usually /usr/bin:/bin): always use absolute
 # paths for uatu AND for your command, as these examples do.

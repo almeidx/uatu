@@ -3,7 +3,7 @@
 
 use crate::commands::{CmdResult, StateArgs};
 use crate::report::{self, DeliverCtx, Sender};
-use crate::util::warn;
+use crate::util::{outln, warn};
 use crate::{liveness, reconcile};
 
 #[derive(clap::Args)]
@@ -19,7 +19,7 @@ pub fn cmd_flush(args: FlushArgs) -> CmdResult {
     // If somebody else holds the lock for the whole wait, they are doing the
     // work — exit 0 with a notice.
     let Some(_lock) = state.flush_lock()? else {
-        println!("uatu: flush lock is held by another process; assuming it is doing the work");
+        outln!("uatu: flush lock is held by another process; assuming it is doing the work");
         return Ok(0);
     };
 

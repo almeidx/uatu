@@ -57,6 +57,9 @@ use in-process fake Discord/SMTP servers).
   `Err(message)`, which `main` prints as `uatu: error: ...` with exit 1.
   Stderr diagnostics go through `util::warn` / `util::error`. State errors
   use `db::StateError`.
+- Command output goes through `util::outln!`, never `println!`, which panics
+  when stdout is unwritable. A closed reader is normal and changes nothing;
+  any other write error is reported by `main` after the work is done.
 - A closed vocabulary (run status, event, digest period, capture mode, ...)
   is declared once with `util::string_enum!`; never match on its string
   names elsewhere.
