@@ -243,9 +243,8 @@ fn fifo(path: &Path) {
 
 /// The ways in which something can be in the way of a config file, and what
 /// uatu says about each.
-const OBSTACLES: [(Obstruct, &str); 5] = [
+const OBSTACLES: [(Obstruct, &str); 4] = [
     (directory, "not a regular file"),
-    (fifo, "not a regular file"),
     (
         |path| {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -473,4 +472,97 @@ fn the_suggested_command_works_for_every_file_name() {
         );
         assert!(text(out.stderr).contains("invalid TOML"), "{hint}");
     }
+}
+
+#[test]
+fn a_config_can_come_from_a_slow_pipe() {
+    let server = common::FakeDiscord::start(vec![]);
+    let config = format!(
+        "[notify]\nevents = [\"failure\"]\nreporters = [\"discord.d\"]\n\
+         [reporters.discord.d]\nwebhook_url = \"{}\"\n",
+        server.url()
+    );
+    let (start, end) = config.split_at(config.len() / 2);
+    let env = TestEnv::new();
+    let write = "printf %s \"$START\"; sleep 0.3; printf %s \"$END\"";
+    let state = env.state_dir();
+    let uatu = |script: String| {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &script])
+            .env("START", start)
+            .env("END", end)
+            .env("UATU", common::uatu_bin())
+            .env("STATE", &state)
+            .env("FIFO", env.dir.path().join("fifo"));
+        let out = output_soon(cmd);
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+    let run = "run --data-dir \"$STATE\"";
+    let job = "-- sh -c 'echo out; exit 7'";
+
+    let ran = (Some(7), "out\n".to_string(), String::new());
+    assert_eq!(
+        uatu(format!(
+            "({write}) | \"$UATU\" {run} --config /dev/stdin {job}"
+        )),
+        ran
+    );
+    assert_eq!(server.hit_count(), 1, "the alert is sent");
+    assert_eq!(
+        uatu(format!(
+            "mkfifo \"$FIFO\"; ({write}) > \"$FIFO\" & \
+             while [ ! -p \"$FIFO\" ]; do sleep 0.01; done; \
+             \"$UATU\" {run} --config \"$FIFO\" {job}"
+        )),
+        ran
+    );
+    assert_eq!(server.hit_count(), 2, "the alert is sent");
+
+    let (code, out, err) = uatu(format!(
+        "({write}) | \"$UATU\" config validate --config /dev/stdin"
+    ));
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("config OK"), "{out}");
+}
+
+#[test]
+fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
+    let env = env_with_queued_alert();
+    let path = env.dir.path().join("fifo");
+    fifo(&path);
+    let check = |args: &[&str], job: &[&str]| {
+        let mut cmd = env.cmd(args);
+        cmd.arg("--config").arg(&path).args(job);
+        let out = output_soon(cmd);
+        let err = text(out.stderr);
+        assert!(err.contains("the pipe did not end within 5s"), "{err}");
+        (out.status.code(), text(out.stdout))
+    };
+    // First nobody writes, then someone does but never closes.
+    for writes in [false, true] {
+        let writer = writes.then(|| {
+            // Opened for reading too, because opening must not wait here.
+            let mut open = std::fs::File::options();
+            let mut writer = open.read(true).write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut writer, b"[log]\n").unwrap();
+            writer
+        });
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = ["--", "sh", "-c", "echo out; exit 7"];
+                assert_eq!(check(&["run"], &job), (Some(7), "out\n".to_string()));
+            });
+            scope.spawn(|| assert_eq!(check(&["flush"], &[]), (Some(1), String::new())));
+        });
+        drop(writer);
+    }
+    let queued: i64 = env
+        .sql()
+        .query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE state = 'queued'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1);
 }

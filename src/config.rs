@@ -14,10 +14,11 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -689,13 +690,16 @@ fn dangling_symlink(path: &Path) -> Option<&Path> {
         .find(|p| p.is_symlink() && !p.exists())
 }
 
-/// Open a config file for reading. Only a regular file will do, or `/dev/null`
-/// for an empty config: a job must not wait for the other end of a FIFO or for
-/// a terminal.
-pub fn open_config(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
+/// How long a pipe may take to deliver a whole config, and how much it may
+/// deliver: a job waits for it.
+const PIPE_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_MAX_BYTES: usize = 1 << 20;
+
+/// Open whatever is at `path` without waiting for the other end of a FIFO, and
+/// without making a terminal ours.
+fn open_without_waiting(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .read(true)
-        // Opening must not wait either, nor make a terminal ours.
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)
         .map_err(|e| match dangling_symlink(path) {
@@ -704,13 +708,72 @@ pub fn open_config(path: &Path) -> io::Result<File> {
                 format!("{} is a symlink without a target", one_line(link)),
             ),
             _ => e,
-        })?;
+        })
+}
+
+/// Only a regular file will do, or `/dev/null` for an empty config. Reading
+/// anything else could take forever.
+fn require_regular(file: File) -> io::Result<File> {
     let md = file.metadata()?;
     let is_dev_null = md.file_type().is_char_device() && md.rdev() == libc::makedev(1, 3);
     if !md.is_file() && !is_dev_null {
         return Err(io::Error::other("not a regular file"));
     }
     Ok(file)
+}
+
+/// Open a config file that is there to stay, unlike what comes from a pipe.
+pub fn open_config(path: &Path) -> io::Result<File> {
+    open_without_waiting(path).and_then(require_regular)
+}
+
+/// The text of a config file, or of a pipe such as `--config <(...)`.
+fn read_config(path: &Path) -> io::Result<String> {
+    let file = open_without_waiting(path)?;
+    if file.metadata()?.file_type().is_fifo() {
+        return read_pipe(file, PIPE_TIMEOUT);
+    }
+    require_regular(file).and_then(io::read_to_string)
+}
+
+/// Read a pipe to its end, which must come within `timeout`.
+fn read_pipe(mut pipe: File, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut text = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the pipe did not end within {}", Dur(timeout)),
+            ));
+        }
+        // Before the first writer comes, a read would report the end. `poll`
+        // does not.
+        let mut ready = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left_ms = left.as_millis() as libc::c_int + 1;
+        if unsafe { libc::poll(&mut ready, 1, left_ms) } < 1 {
+            continue;
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => return io::read_to_string(&text[..]),
+            Ok(n) if text.len() + n > PIPE_MAX_BYTES => {
+                return Err(io::Error::other(format!(
+                    "the pipe has more than {}",
+                    ByteSize(PIPE_MAX_BYTES as u64)
+                )));
+            }
+            Ok(n) => text.extend_from_slice(&chunk[..n]),
+            // Another reader was faster.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Where `uatu init` writes: the per-user config path.
@@ -734,7 +797,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         return out;
     };
     out.path = Some(path.clone());
-    let text = match open_config(&path).and_then(io::read_to_string) {
+    let text = match read_config(&path) {
         Ok(t) => t,
         Err(e) => {
             out.invalid = Some(format!("cannot read config {}: {e}", one_line(&path)));
@@ -1572,5 +1635,57 @@ digest = "off"
             let expected = expected.map(at).map_err(|path| path.map(at));
             assert_eq!(found(names), expected, "{names:?}");
         }
+    }
+
+    #[test]
+    fn a_pipe_must_end_in_time() {
+        use std::io::Write;
+        const LONG: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(50);
+        let pipe = || {
+            let (reader, writer) = io::pipe().unwrap();
+            (File::from(std::os::fd::OwnedFd::from(reader)), writer)
+        };
+        let error = |result: io::Result<String>| result.unwrap_err().to_string();
+
+        let (reader, mut writer) = pipe();
+        let slow = std::thread::spawn(move || {
+            for part in ["[log]\n", "trim = ", "\"head\"\n"] {
+                writer.write_all(part.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(read_pipe(reader, LONG).unwrap(), "[log]\ntrim = \"head\"\n");
+        slow.join().unwrap();
+
+        // The limit is for the whole text, not for each part of it.
+        let (reader, mut writer) = pipe();
+        let trickle = std::thread::spawn(move || {
+            while writer.write_all(b"#").is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert_eq!(
+            error(read_pipe(reader, SHORT)),
+            "the pipe did not end within 50ms"
+        );
+        trickle.join().unwrap();
+
+        let (reader, mut writer) = pipe();
+        let endless = std::thread::spawn(move || while writer.write_all(&[b'#'; 4096]).is_ok() {});
+        assert_eq!(
+            error(read_pipe(reader, LONG)),
+            "the pipe has more than 1MiB"
+        );
+        endless.join().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        assert_eq!(
+            error(read_pipe(open_without_waiting(&fifo).unwrap(), SHORT)),
+            "the pipe did not end within 50ms"
+        );
     }
 }

@@ -3,6 +3,7 @@
 //! plus the checks that need the whole config (references, reporter
 //! definitions).
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 
 use crate::commands::CmdResult;
@@ -19,8 +20,11 @@ pub struct ValidateArgs {
 
 pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     let found = config::resolve_config_path(args.config.as_deref());
-    if let Some(path) = &found {
-        // Says why the runtime load refuses the file, and never waits for it.
+    if let Some(path) = &found
+        && !std::fs::metadata(path).is_ok_and(|md| md.file_type().is_fifo())
+    {
+        // Says why the runtime load refuses the file. Not for a pipe, which can
+        // be opened only once.
         config::open_config(path)
             .map_err(|e| format!("cannot read config {}: {e}", crate::quote::one_line(path)))?;
     }
