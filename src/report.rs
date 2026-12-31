@@ -309,7 +309,8 @@ enum Attempt {
 
 /// Settle a claim the way its attempt came out, and log that. Never returns
 /// an error: failures queue or expire. With a `deadline` (the `run` path) the
-/// state write cannot wait for SQLite beyond it.
+/// state write cannot wait for SQLite beyond it. A settlement that did not
+/// apply is logged as such, without the retry or expiry it failed to store.
 fn settle(
     ctx: &DeliverCtx,
     label: &str,
@@ -319,8 +320,13 @@ fn settle(
     deadline: Option<Instant>,
     write: impl FnOnce(Settlement<'_>) -> Result<bool, StateError>,
 ) {
-    let record = |settlement: Settlement<'_>| {
-        let _ = ctx.db.with_deadline(deadline, || write(settlement));
+    let unrecorded = |settlement: Settlement<'_>| {
+        let why = match ctx.db.with_deadline(deadline, || write(settlement)) {
+            Ok(true) => return None,
+            Ok(false) => "no longer claimed by this wrapper".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Some(format!("; outcome not recorded: {why}"))
     };
     let (reason, expired) = match attempt {
         Attempt::Sent { outcome, totals } => {
@@ -330,21 +336,26 @@ fn settle(
             }
             match outcome {
                 SendOutcome::Delivered => {
-                    record(Settlement::Delivered { at_ms: now_ms() });
-                    ctx.oplog
-                        .info("delivery_succeeded", &format!("{label} delivered"), &fields);
+                    let note = unrecorded(Settlement::Delivered { at_ms: now_ms() });
+                    ctx.oplog.info(
+                        "delivery_succeeded",
+                        &format!("{label} delivered{}", note.unwrap_or_default()),
+                        &fields,
+                    );
                 }
                 SendOutcome::Failed { error, retry_after } => {
                     let retry_at_ms = next_attempt_ms(prior_attempts, retry_after);
                     let error = ctx.redactor.redact_str(&error);
-                    record(Settlement::Failed {
+                    let note = unrecorded(Settlement::Failed {
                         retry_at_ms,
                         error: &error,
                     });
-                    fields.push(("next_attempt_at", serde_json::json!(rfc3339(retry_at_ms))));
+                    if note.is_none() {
+                        fields.push(("next_attempt_at", serde_json::json!(rfc3339(retry_at_ms))));
+                    }
                     ctx.oplog.warn(
                         "delivery_failed",
-                        &format!("{label} failed: {error}"),
+                        &format!("{label} failed: {error}{}", note.unwrap_or_default()),
                         &fields,
                     );
                 }
@@ -352,7 +363,7 @@ fn settle(
             return;
         }
         Attempt::OutOfBudget => {
-            record(released_now());
+            unrecorded(released_now());
             return;
         }
         Attempt::TooOld => (
@@ -365,8 +376,16 @@ fn settle(
             (reason, expired)
         }
     };
-    record(Settlement::Expired { reason: &reason });
-    ctx.oplog.warn("delivery_expired", &expired, &fields);
+    match unrecorded(Settlement::Expired { reason: &reason }) {
+        None => ctx.oplog.warn("delivery_expired", &expired, &fields),
+        Some(note) => {
+            ctx.oplog.warn(
+                "delivery_failed",
+                &format!("{label}: {reason}{note}"),
+                &fields,
+            );
+        }
+    }
 }
 
 /// Attempt one claimed row and settle it.
@@ -660,5 +679,113 @@ mod tests {
             parse_retry_after("1e300"),
             Some(Duration::from_secs(86_400))
         );
+    }
+
+    /// Settle one claimed row after `attempt` came out, and return the log
+    /// entry with the row's final state. With `lost`, the row has been
+    /// released to the queue behind the claim's back.
+    fn settled(
+        attempt: Attempt,
+        lost: bool,
+        deadline: Option<Instant>,
+    ) -> (Option<serde_json::Value>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+        let log = dir.path().join("uatu.jsonl");
+        let cfg = Config::default();
+        let redactor = std::sync::Arc::new(Redactor::empty());
+        let oplog = OpLog::new(log.clone(), u64::MAX, redactor.clone());
+        let sender = Sender::new().unwrap();
+        let ctx = DeliverCtx::new(&db, &cfg, &oplog, &sender, &redactor);
+        let owner = Liveness {
+            pid: 10,
+            start_ticks: 20,
+            boot_id: "boot-a".into(),
+        };
+        let claim = db
+            .insert_claimed_delivery("R1", "j", "failure", "discord.d", 100, &owner)
+            .unwrap();
+        if lost {
+            assert!(db.requeue_orphaned_delivery(&claim, 200).unwrap());
+        }
+        settle(&ctx, "it", Vec::new(), 0, attempt, deadline, |settlement| {
+            db.settle_delivery(&claim, settlement)
+        });
+        let entry = std::fs::read_to_string(&log)
+            .ok()
+            .map(|text| serde_json::from_str(&text).expect("one log entry"));
+        let state = db.deliveries_for_run("R1").unwrap()[0].state;
+        (entry, state.to_string())
+    }
+
+    #[test]
+    fn log_claims_only_what_the_settlement_stored() {
+        fn sent(outcome: SendOutcome) -> Attempt {
+            Attempt::Sent {
+                outcome,
+                totals: None,
+            }
+        }
+        type Case = (fn() -> Attempt, &'static str, [&'static str; 2]);
+        let stored: [Case; 4] = [
+            (
+                || sent(SendOutcome::Delivered),
+                "delivered",
+                ["delivery_succeeded", "it delivered"],
+            ),
+            (
+                || sent(SendOutcome::failed("boom".to_string())),
+                "queued",
+                ["delivery_failed", "it failed: boom"],
+            ),
+            (
+                || Attempt::Undeliverable("no reporter".to_string()),
+                "expired",
+                ["delivery_expired", "it: no reporter"],
+            ),
+            (
+                || Attempt::TooOld,
+                "expired",
+                ["delivery_expired", "it expired after 7d"],
+            ),
+        ];
+        let lost = [
+            ["delivery_succeeded", "it delivered"],
+            ["delivery_failed", "it failed: boom"],
+            ["delivery_failed", "it: no reporter"],
+            ["delivery_failed", "it: retry max age (7d) exceeded"],
+        ];
+        for ((attempt, state, [event, message]), [lost_event, lost_message]) in
+            stored.into_iter().zip(lost)
+        {
+            let (entry, after) = settled(attempt(), false, None);
+            let entry = entry.expect("logged");
+            assert_eq!(after, state, "{entry}");
+            assert_eq!([&entry["event"], &entry["message"]], [event, message]);
+            assert_eq!(entry.get("next_attempt_at").is_some(), after == "queued");
+
+            let (entry, after) = settled(attempt(), true, None);
+            let entry = entry.expect("logged");
+            assert_eq!(after, "queued", "{entry}");
+            assert_eq!(entry["event"], lost_event);
+            assert_eq!(
+                entry["message"],
+                format!("{lost_message}; outcome not recorded: no longer claimed by this wrapper")
+            );
+            assert_eq!(entry.get("next_attempt_at"), None);
+        }
+
+        let boom = sent(SendOutcome::failed("boom".to_string()));
+        let (entry, after) = settled(boom, false, Some(Instant::now()));
+        let entry = entry.expect("logged");
+        assert_eq!(after, "sending", "{entry}");
+        assert_eq!(
+            entry["message"],
+            "it failed: boom; outcome not recorded: state deadline exceeded"
+        );
+        assert_eq!(entry.get("next_attempt_at"), None);
+
+        let (entry, after) = settled(Attempt::OutOfBudget, false, None);
+        assert_eq!((entry, after.as_str()), (None, "queued"));
     }
 }
