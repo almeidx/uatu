@@ -526,9 +526,13 @@ fn detached_child_holding_only_one_stream_is_noted() {
 }
 
 /// A config under which a debug build captures about 1 MB/s of short lines, so
-/// that passthrough gets far ahead of capture.
+/// that passthrough gets far ahead of capture. A rule with `\b` depends on what
+/// surrounds a match, so each line has to be searched on its own, however
+/// capture groups its input.
 fn slow_capture_config(mode: &str) -> String {
-    let rules: Vec<String> = (0..16).map(|i| format!("\"[a-z]+{i}=[^ ]+\"")).collect();
+    let rules: Vec<String> = (0..4)
+        .map(|i| format!("\"\\\\b[a-z]+{i}=[^ ]+\""))
+        .collect();
     format!(
         "[global]\nmin_free_bytes = \"0 B\"\ncapture_mode = \"{mode}\"\ncapture_head_bytes = \"1KB\"\ncapture_tail_bytes = \"1KB\"\n[redaction]\nregex = [{}]\n",
         rules.join(", ")
