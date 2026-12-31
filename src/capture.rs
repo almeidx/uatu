@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,25 +50,79 @@ impl Ring {
         self.buf.extend(data);
     }
 
-    fn omitted(&self) -> u64 {
-        self.total_pushed - self.buf.len() as u64
+    /// Write the marker, if bytes were evicted, and then the ring. `stored`
+    /// counts the ring bytes written, also when a later write fails; the
+    /// marker is bookkeeping, not stored content.
+    fn flush(&self, file: &mut File, stored: &mut u64) -> std::io::Result<()> {
+        let evicted = self.total_pushed - self.buf.len() as u64;
+        if evicted > 0 {
+            let marker = format!("\n--- uatu: {evicted} bytes omitted (capped capture) ---\n");
+            file.write_all(marker.as_bytes())?;
+        }
+        let (a, b) = self.buf.as_slices();
+        for part in [a, b] {
+            file.write_all(part)?;
+            *stored += part.len() as u64;
+        }
+        Ok(())
     }
 }
 
-struct Capped {
-    head_remaining: u64,
-    tail: Ring,
+/// Where the next bytes of a stream that has not degraded go.
+enum Region {
+    /// `Keep::Full`: the file, without a limit.
+    Everything,
+    /// The file, for `remaining` more bytes.
+    Head {
+        remaining: NonZeroU64,
+        tail_bytes: u64,
+    },
+    /// The ring, which `finalize` writes to the file.
+    Tail(Ring),
+}
+
+impl Region {
+    /// Capped mode with `head_left` bytes of head still to fill.
+    fn capped(head_left: u64, tail_bytes: u64) -> Region {
+        match NonZeroU64::new(head_left) {
+            Some(remaining) => Region::Head {
+                remaining,
+                tail_bytes,
+            },
+            None => Region::Tail(Ring {
+                buf: VecDeque::new(),
+                cap: tail_bytes as usize,
+                total_pushed: 0,
+            }),
+        }
+    }
+}
+
+/// `Storing` moves through its regions in order; a failed write ends it.
+enum Phase {
+    Storing {
+        file: File,
+        region: Region,
+    },
+    /// Final: the file is closed and later bytes are only counted.
+    Degraded {
+        reason: String,
+    },
+}
+
+impl Phase {
+    fn write_failed(e: std::io::Error) -> Phase {
+        Phase::Degraded {
+            reason: format!("capture write error: {e}"),
+        }
+    }
 }
 
 struct Sink {
-    /// `None` once the stream has degraded.
-    file: Option<File>,
+    phase: Phase,
     path: PathBuf,
-    /// `None` stores everything.
-    capped: Option<Capped>,
     stored: u64,
     omitted: u64,
-    reason: Option<String>,
 }
 
 impl Sink {
@@ -78,111 +133,89 @@ impl Sink {
             .truncate(true)
             .mode(0o600)
             .open(&path);
-        let (file, reason) = match opened {
-            Ok(f) => (Some(f), None),
-            // Degraded from the start; keep consuming to count bytes.
-            Err(e) => (None, Some(format!("cannot open capture file: {e}"))),
+        let phase = match opened {
+            Ok(file) => Phase::Storing {
+                file,
+                region: match keep {
+                    Keep::Full => Region::Everything,
+                    Keep::Capped {
+                        head_bytes,
+                        tail_bytes,
+                    } => Region::capped(head_bytes, tail_bytes),
+                },
+            },
+            Err(e) => Phase::Degraded {
+                reason: format!("cannot open capture file: {e}"),
+            },
         };
         Sink {
-            file,
+            phase,
             path,
-            capped: match keep {
-                Keep::Full => None,
-                Keep::Capped {
-                    head_bytes,
-                    tail_bytes,
-                } => Some(Capped {
-                    head_remaining: head_bytes,
-                    tail: Ring {
-                        buf: VecDeque::new(),
-                        cap: tail_bytes as usize,
-                        total_pushed: 0,
-                    },
-                }),
-            },
             stored: 0,
             omitted: 0,
-            reason,
         }
-    }
-
-    fn write_file(&mut self, data: &[u8]) -> bool {
-        if let Some(f) = self.file.as_mut() {
-            match f.write_all(data) {
-                Ok(()) => {
-                    self.stored += data.len() as u64;
-                    return true;
-                }
-                Err(e) => {
-                    self.reason
-                        .get_or_insert_with(|| format!("capture write error: {e}"));
-                    self.file = None;
-                }
-            }
-        }
-        false
     }
 
     /// One redacted line (or fragment) arrives here.
-    fn accept(&mut self, mut data: &[u8]) {
-        if self.file.is_none() {
+    fn accept(&mut self, data: &[u8]) {
+        let Phase::Storing { file, region } = &mut self.phase else {
+            self.omitted += data.len() as u64;
+            return;
+        };
+        let to_file = match region {
+            Region::Everything => data.len(),
+            Region::Head { remaining, .. } => remaining.get().min(data.len() as u64) as usize,
+            Region::Tail(ring) => return ring.push(data),
+        };
+        let (head, rest) = data.split_at(to_file);
+        if let Err(e) = file.write_all(head) {
+            self.phase = Phase::write_failed(e);
             self.omitted += data.len() as u64;
             return;
         }
-        let head = match &self.capped {
-            None => data.len(),
-            Some(capped) => (capped.head_remaining as usize).min(data.len()),
-        };
-        if head > 0 {
-            if !self.write_file(&data[..head]) {
-                self.omitted += data.len() as u64;
-                return;
-            }
-            data = &data[head..];
+        self.stored += head.len() as u64;
+        if let Region::Head {
+            remaining,
+            tail_bytes,
+        } = region
+        {
+            *region = Region::capped(remaining.get() - head.len() as u64, *tail_bytes);
         }
-        if let Some(capped) = &mut self.capped {
-            capped.head_remaining -= head as u64;
-            if !data.is_empty() {
-                capped.tail.push(data);
-            }
+        if let Region::Tail(ring) = region {
+            ring.push(rest);
         }
     }
 
     fn finalize(mut self) -> CaptureMeta {
-        if let Some(capped) = self.capped.take() {
-            if self.reason.is_some() {
-                // Degraded: anything still in the ring is lost too.
-                self.omitted += capped.tail.total_pushed;
-            } else if capped.tail.total_pushed > 0 {
-                let evicted = capped.tail.omitted();
-                if evicted > 0 {
-                    let marker =
-                        format!("\n--- uatu: {evicted} bytes omitted (capped capture) ---\n");
-                    // marker bytes are bookkeeping, not stored content
-                    if self.write_file(marker.as_bytes()) {
-                        self.stored -= marker.len() as u64;
-                    }
-                }
-                let stored_before_tail = self.stored;
-                let (a, b) = capped.tail.buf.as_slices();
-                self.write_file(a);
-                self.write_file(b);
-                // Tail bytes that did not reach the file are as lost as the
-                // ones the ring evicted.
-                let tail_stored = self.stored - stored_before_tail;
-                self.omitted += capped.tail.total_pushed - tail_stored;
+        if let Phase::Storing {
+            file,
+            region: Region::Tail(ring),
+        } = &mut self.phase
+        {
+            let mut tail_stored = 0;
+            let flushed = ring.flush(file, &mut tail_stored);
+            self.stored += tail_stored;
+            // Tail bytes that did not reach the file are as lost as the ones
+            // the ring evicted.
+            self.omitted += ring.total_pushed - tail_stored;
+            if let Err(e) = flushed {
+                self.phase = Phase::write_failed(e);
             }
         }
-        if let Some(f) = self.file.take() {
-            let _ = f.sync_data();
-        }
-        let have_file = self.stored > 0 || self.reason.is_none() || self.path.exists();
+        let reason = match self.phase {
+            Phase::Storing { file, .. } => {
+                let _ = file.sync_data();
+                None
+            }
+            Phase::Degraded { reason } => Some(reason),
+        };
+        let have_file = self.stored > 0 || reason.is_none() || self.path.exists();
         CaptureMeta {
             path: have_file.then(|| self.path.to_string_lossy().into_owned()),
             bytes_total: 0, // the pump owns the raw byte counter; its caller fills this in
             bytes_stored: self.stored,
             bytes_omitted: self.omitted,
-            reason: self.reason,
+            reason,
         }
     }
 }
