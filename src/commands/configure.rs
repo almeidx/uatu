@@ -53,12 +53,15 @@ fn routing_event_names() -> Vec<&'static str> {
 /// for `init --interactive`), or the standard config location.
 pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
     let target = target
-        .or_else(|| config::resolve_config_path(None))
+        .or_else(config::default_config_file)
         .unwrap_or_else(config::default_config_target);
 
     let mut cfg = Config::default();
     let existed = target.exists();
     if existed {
+        // The backup reads the file. Fail now, not after all the questions.
+        config::open_config(&target)
+            .map_err(|e| format!("cannot edit {}: {e}", target.display()))?;
         let loaded = config::load_runtime(Some(&target));
         if let Some(e) = &loaded.invalid {
             warn(format_args!("existing config is unusable ({e})"));

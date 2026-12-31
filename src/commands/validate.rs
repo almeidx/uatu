@@ -18,7 +18,13 @@ pub struct ValidateArgs {
 }
 
 pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
-    let Some(path) = config::resolve_config_path(args.config.as_deref()) else {
+    let found = config::resolve_config_path(args.config.as_deref());
+    if let Some(path) = &found {
+        // Says why the runtime load refuses the file, and never waits for it.
+        config::open_config(path)
+            .map_err(|e| format!("cannot read config {}: {e}", crate::quote::one_line(path)))?;
+    }
+    let Some(path) = found else {
         return Err(format!(
             "no config file found (searched {})",
             config::CONFIG_SEARCH_ORDER

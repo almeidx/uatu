@@ -13,12 +13,16 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::quote::one_line;
 use crate::redact::Redactor;
 use crate::util::{parse_bytes, parse_duration, string_enum};
 
@@ -630,14 +634,83 @@ fn user_config_path() -> Option<PathBuf> {
     Some(base.join("uatu").join("uatu.toml"))
 }
 
+/// The config file to read: `--config`, else the first file in a default
+/// location. When there is none, but something in such a location is in the
+/// way of one, this is the path of that: reading it then fails, which is
+/// different from having no config at all.
 pub fn resolve_config_path(cli: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = cli {
         return Some(p.to_path_buf());
     }
+    match search(default_locations()) {
+        Ok(file) => Some(file),
+        Err(obstacle) => obstacle,
+    }
+}
+
+/// The config file in a default location, if there is one.
+pub fn default_config_file() -> Option<PathBuf> {
+    search(default_locations()).ok()
+}
+
+fn default_locations() -> impl Iterator<Item = PathBuf> {
     user_config_path()
         .into_iter()
         .chain([PathBuf::from(SYSTEM_CONFIG)])
-        .find(|p| p.is_file())
+}
+
+/// The first regular file. `Err` when there is none, with the first path that
+/// may be meant as a config file: one that is something else, or that cannot be
+/// looked at.
+fn search(locations: impl Iterator<Item = PathBuf>) -> Result<PathBuf, Option<PathBuf>> {
+    let mut obstacle = None;
+    for path in locations {
+        let absent = match std::fs::metadata(&path) {
+            Ok(md) if md.is_file() => return Ok(path),
+            Ok(_) => false,
+            Err(e) => match e.kind() {
+                io::ErrorKind::NotFound => dangling_symlink(&path).is_none(),
+                io::ErrorKind::NotADirectory => true,
+                _ => false,
+            },
+        };
+        if !absent {
+            obstacle.get_or_insert(path);
+        }
+    }
+    Err(obstacle)
+}
+
+/// For a `path` that was not found: the symlink without a target that is to
+/// blame, either the file itself or its directory.
+fn dangling_symlink(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .take(2)
+        .find(|p| p.is_symlink() && !p.exists())
+}
+
+/// Open a config file for reading. Only a regular file will do, or `/dev/null`
+/// for an empty config: a job must not wait for the other end of a FIFO or for
+/// a terminal.
+pub fn open_config(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        // Opening must not wait either, nor make a terminal ours.
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| match dangling_symlink(path) {
+            Some(link) if e.kind() == io::ErrorKind::NotFound => io::Error::new(
+                e.kind(),
+                format!("{} is a symlink without a target", one_line(link)),
+            ),
+            _ => e,
+        })?;
+    let md = file.metadata()?;
+    let is_dev_null = md.file_type().is_char_device() && md.rdev() == libc::makedev(1, 3);
+    if !md.is_file() && !is_dev_null {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
 }
 
 /// Where `uatu init` writes: the per-user config path.
@@ -645,9 +718,9 @@ pub fn default_config_target() -> PathBuf {
     user_config_path().unwrap_or_else(|| PathBuf::from("./uatu/uatu.toml"))
 }
 
-/// Lenient runtime load: missing file → configless; invalid TOML → local-only;
-/// per-table type errors → that table falls back to defaults with a warning;
-/// unknown keys → warnings.
+/// Lenient runtime load: no file → configless; a file that cannot be read or is
+/// not TOML → local-only; per-table type errors → that table falls back to
+/// defaults with a warning; unknown keys → warnings.
 pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let mut out = LoadOutcome {
         path: None,
@@ -661,10 +734,10 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         return out;
     };
     out.path = Some(path.clone());
-    let text = match std::fs::read_to_string(&path) {
+    let text = match open_config(&path).and_then(io::read_to_string) {
         Ok(t) => t,
         Err(e) => {
-            out.invalid = Some(format!("cannot read config {}: {e}", path.display()));
+            out.invalid = Some(format!("cannot read config {}: {e}", one_line(&path)));
             return out;
         }
     };
@@ -673,7 +746,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         Err(e) => {
             out.invalid = Some(format!(
                 "invalid TOML in {}: {}",
-                path.display(),
+                one_line(&path),
                 without_source_line(&text, &e)
             ));
             return out;
@@ -1472,5 +1545,30 @@ digest = "off"
             }
         }
         assert!(explained > damaged.len() / 2, "{explained} were refused");
+    }
+
+    #[test]
+    fn a_later_config_file_wins_over_an_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("directory")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        std::fs::write(at("file"), "").unwrap();
+        std::fs::write(at("other file"), "").unwrap();
+        let found = |names: &[&str]| search(names.iter().map(|name| at(name)));
+
+        for (names, expected) in [
+            (&["file", "other file"][..], Ok("file")),
+            (&["absent", "other file"], Ok("other file")),
+            (&["directory", "file"], Ok("file")),
+            (&["dangling", "file"], Ok("file")),
+            (&["directory", "dangling"], Err(Some("directory"))),
+            (&["absent", "dangling"], Err(Some("dangling"))),
+            (&["dangling/uatu.toml"], Err(Some("dangling/uatu.toml"))),
+            (&["absent", "absent/uatu.toml", "file/uatu.toml"], Err(None)),
+        ] {
+            let expected = expected.map(at).map_err(|path| path.map(at));
+            assert_eq!(found(names), expected, "{names:?}");
+        }
     }
 }
