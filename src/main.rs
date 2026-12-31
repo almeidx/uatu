@@ -109,7 +109,10 @@ fn main() -> ExitCode {
 
 fn dispatch(cmd: Cmd) -> CmdResult {
     match cmd {
-        Cmd::Run(args) => Ok(cmd_run(args)),
+        Cmd::Run(args) => {
+            uatu::util::limit_stderr_waits();
+            Ok(cmd_run(args))
+        }
         Cmd::Flush(args) => cmd_flush(args),
         Cmd::History(args) => cmd_history(args),
         Cmd::Show(args) => cmd_show(args),

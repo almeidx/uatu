@@ -9,9 +9,36 @@
 //! `main` calls [`survive_file_size_limit`] before anything is written.
 
 use std::io::Write;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use jiff::Timestamp;
+
+/// How long `uatu run` waits, in total, while stderr takes nothing.
+const STDERR_PATIENCE: Duration = Duration::from_millis(500);
+const STDERR_TICK: Duration = Duration::from_millis(10);
+
+struct ImpatientStderr {
+    patience: Duration,
+    /// The thread of a line that was given up. It may still get through.
+    stuck: Option<JoinHandle<()>>,
+}
+
+/// `None`: every line waits for the reader, however long that takes.
+static IMPATIENT_STDERR: Mutex<Option<ImpatientStderr>> = Mutex::new(None);
+
+/// From now on, drop a line rather than wait long for the reader of stderr.
+/// For `uatu run`, where a message must not hold the job.
+pub fn limit_stderr_waits() {
+    if let Ok(mut stderr) = IMPATIENT_STDERR.lock() {
+        *stderr = Some(ImpatientStderr {
+            patience: STDERR_PATIENCE,
+            stuck: None,
+        });
+    }
+}
 
 /// Every uatu message on stderr carries this prefix so cron mail can tell
 /// uatu's own diagnostics from the job's output.
@@ -27,8 +54,71 @@ pub fn error(msg: impl std::fmt::Display) {
 /// full disk or a pipe without a reader, which would replace the exit code.
 /// A single write, so that a nearly full pipe does not take only the start of
 /// the line and glue the job's next output to it.
+///
+/// After [`limit_stderr_waits`], the write has its own thread, which is left
+/// behind once `STDERR_PATIENCE` is used up; later lines are dropped until it
+/// gets through. Polling before a direct write is not enough: the job's output
+/// may take the room first, and a terminal or a long line may need more than
+/// there is. `O_NONBLOCK` is no way out either, since the job shares the open
+/// file.
 pub fn stderr_line(line: impl std::fmt::Display) {
-    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+    let line: Arc<str> = format!("{line}\n").into();
+    let Ok(mut stderr) = IMPATIENT_STDERR.lock() else {
+        return;
+    };
+    let Some(ImpatientStderr { patience, stuck }) = &mut *stderr else {
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        return;
+    };
+    if stuck.as_ref().is_some_and(|writer| !writer.is_finished()) {
+        return;
+    }
+    let mut out_of_patience = || {
+        let used_up = patience.is_zero();
+        *patience = patience.saturating_sub(STDERR_TICK);
+        used_up
+    };
+    let (done, written) = mpsc::channel::<()>();
+    let writer = crate::worker::spawn("uatu-message", {
+        let line = Arc::clone(&line);
+        move || {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            drop(done);
+        }
+    });
+    let Ok(writer) = writer else {
+        // The next best: a pipe that is ready has room for PIPE_BUF bytes.
+        for chunk in line.as_bytes().chunks(libc::PIPE_BUF) {
+            while !stderr_ready() {
+                if out_of_patience() {
+                    return;
+                }
+                std::thread::sleep(STDERR_TICK);
+            }
+            if std::io::stderr().write_all(chunk).is_err() {
+                return;
+            }
+        }
+        return;
+    };
+    while written.recv_timeout(STDERR_TICK) == Err(RecvTimeoutError::Timeout) {
+        // While stderr is ready, only the thread or a disk is slow.
+        if !stderr_ready() && out_of_patience() {
+            *stuck = Some(writer);
+            return;
+        }
+    }
+    let _ = writer.join();
+}
+
+/// Whether stderr takes output, or reports an error, at this moment.
+fn stderr_ready() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
 }
 
 /// Let a write past the file size limit (`ulimit -f`) fail with EFBIG, like
