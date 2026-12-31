@@ -135,12 +135,9 @@ impl StateArgs {
         let loaded = config::load_runtime(self.config.as_deref());
         let invalid_retention = loaded.retention_invalid.as_ref();
         if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
-            // The first line says what is wrong. Under broken TOML, the others
-            // quote the source line, which can hold a webhook URL or password.
-            let problem = e.lines().next().unwrap_or(e);
             let path = loaded.path.unwrap_or_default();
             return Err(format!(
-                "{problem}; nothing was done, see `uatu config validate --config {path:?}`"
+                "{e}; nothing was done, see `uatu config validate --config {path:?}`"
             ));
         }
         let (redactor, state) = self.open_state(&loaded, report)?;

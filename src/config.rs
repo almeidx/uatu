@@ -2,6 +2,10 @@
 //! unknown-key handling (lenient at runtime, strict in `config validate`), and
 //! effective per-run setting resolution (CLI > job > global > built-in default).
 //!
+//! What the runtime load reports ends up in cron mail and in the log, so it
+//! names the position or the key and never quotes a value or a source line.
+//! `config validate`, which a user runs by hand, quotes both.
+//!
 //! The section structs are the schema: their serde field lists are the known
 //! keys of each table, and [`Config::to_toml`] renders through the same structs
 //! that [`parse_document`] reads.
@@ -535,13 +539,28 @@ impl Config {
 
     /// The redactor for everything stored or sent: configured literals and
     /// patterns plus the auto-derived secrets. `Err` when a pattern does not
-    /// compile.
+    /// compile; the message quotes it.
     pub fn redactor(&self) -> Result<Redactor, String> {
         Redactor::new(
             &self.redaction.literals,
             &self.redaction.regex,
             &self.auto_secrets(),
         )
+    }
+
+    /// What [`Self::redactor`] fails on, without quoting it: a rule often is, or
+    /// contains, the secret that it hides.
+    fn invalid_rule(&self) -> String {
+        let RedactionCfg { literals, regex } = &self.redaction;
+        let literal = |rule: &[String]| Redactor::new(rule, &[], &[]).is_err();
+        let pattern = |rule: &[String]| Redactor::new(&[], rule, &[]).is_err();
+        if let Some(i) = literals.chunks(1).position(literal) {
+            format!("rule {} in [redaction].literals does not compile", i + 1)
+        } else if let Some(i) = regex.chunks(1).position(pattern) {
+            format!("rule {} in [redaction].regex does not compile", i + 1)
+        } else {
+            "the rule that hides a webhook URL or SMTP password does not compile".to_string()
+        }
     }
 
     /// Render as a TOML document that [`parse_document`] reads back to an
@@ -582,11 +601,15 @@ pub struct LoadOutcome {
 
 impl LoadOutcome {
     /// The redactor for this config. `Err` for either way redaction can be
-    /// unusable: the table did not parse, or a rule does not compile.
+    /// unusable: the table did not parse, or a rule does not compile. The
+    /// message quotes neither.
     pub fn redactor(&self) -> Result<Redactor, String> {
         match &self.redaction_invalid {
             Some(e) => Err(e.clone()),
-            None => self.config.redactor(),
+            None => self
+                .config
+                .redactor()
+                .map_err(|_| self.config.invalid_rule()),
         }
     }
 }
@@ -648,7 +671,11 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let doc: toml::Value = match toml::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
-            out.invalid = Some(format!("invalid TOML in {}: {e}", path.display()));
+            out.invalid = Some(format!(
+                "invalid TOML in {}: {}",
+                path.display(),
+                without_source_line(&e)
+            ));
             return out;
         }
     };
@@ -657,6 +684,43 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     out.warnings = parsed.warnings;
     out.redaction_invalid = parsed.redaction_invalid;
     out.retention_invalid = parsed.retention_invalid;
+    out
+}
+
+/// A syntax error without the source line that its `Display` quotes: the
+/// position, which is the first line, and the parser's fixed text.
+fn without_source_line(e: &toml::de::Error) -> String {
+    let report = e.to_string();
+    let position = report.lines().next().unwrap_or_default();
+    format!("{position}: {}", e.message())
+}
+
+/// A type or value error without the value. serde and the value types of this
+/// schema all quote the value, and only fixed text comes before it.
+fn without_value(e: &toml::de::Error) -> String {
+    let message = e.message();
+    let mut out = match message.find(['"', '`']) {
+        // This one quotes the name of a field.
+        Some(_) if message.starts_with("missing field ") => message.to_string(),
+        Some(value) => message[..value].trim_end().to_string(),
+        None => message.to_string(),
+    };
+    // serde ends with the type it wanted. Our own messages do not, and there
+    // the same words could come from the value.
+    if out.len() < message.len()
+        && (message.starts_with("invalid type: ") || message.starts_with("invalid value: "))
+        && let Some((_, expected)) = message.rsplit_once(", expected ")
+    {
+        out.push_str(", expected ");
+        out.push_str(expected);
+    }
+    // `Display` adds only the path of the key.
+    if let Some(key) = e.to_string().strip_prefix(message).map(str::trim)
+        && !key.is_empty()
+    {
+        out.push(' ');
+        out.push_str(key);
+    }
     out
 }
 
@@ -676,11 +740,21 @@ pub struct Parsed {
 /// Collects one document's findings while its tables are read.
 #[derive(Default)]
 struct Findings {
+    /// Quote the refused values, for [`parse_document_quoting`].
+    quote_values: bool,
     unknown: Vec<String>,
     problems: Vec<String>,
 }
 
 impl Findings {
+    fn explain(&self, e: &toml::de::Error) -> String {
+        if self.quote_values {
+            e.to_string()
+        } else {
+            without_value(e)
+        }
+    }
+
     /// Deserialize one table as `T`, recording the keys `T` does not declare.
     fn entry<T: DeserializeOwned>(
         &mut self,
@@ -706,7 +780,8 @@ impl Findings {
             Some(Ok(t)) => t,
             Some(Err(e)) => {
                 self.problems.push(format!(
-                    "config table [{key}] is invalid and was ignored: {e}"
+                    "config table [{key}] is invalid and was ignored: {}",
+                    self.explain(&e)
                 ));
                 T::default()
             }
@@ -735,7 +810,8 @@ impl Findings {
                     out.insert(name.clone(), t);
                 }
                 Err(e) => self.problems.push(format!(
-                    "config entry [{label}.{name}] is invalid and was ignored: {e}"
+                    "config entry [{label}.{name}] is invalid and was ignored: {}",
+                    self.explain(&e)
                 )),
             }
         }
@@ -745,12 +821,26 @@ impl Findings {
 
 /// Read a parsed TOML document into a [`Config`] without failing: unknown keys
 /// and per-table type errors become warnings (the table or entry falls back to
-/// its default / is dropped). Callers decide how strict to be about them.
+/// its default / is dropped). Callers decide how strict to be about them. The
+/// messages never contain a value, only names.
 pub fn parse_document(doc: &toml::Value) -> Parsed {
+    read_document(doc, false)
+}
+
+/// [`parse_document`] with the refused values in the messages. Only for output
+/// that nobody but the user at the terminal reads.
+pub fn parse_document_quoting(doc: &toml::Value) -> Parsed {
+    read_document(doc, true)
+}
+
+fn read_document(doc: &toml::Value, quote_values: bool) -> Parsed {
     let Some(root) = doc.as_table() else {
         return Parsed::default();
     };
-    let mut found = Findings::default();
+    let mut found = Findings {
+        quote_values,
+        ..Findings::default()
+    };
     let known = fields_of::<Doc>();
     found.unknown.extend(
         root.keys()
@@ -769,6 +859,7 @@ pub fn parse_document(doc: &toml::Value) -> Parsed {
         None => {}
         Some(Ok(r)) => config.retention = r,
         Some(Err(e)) => {
+            let e = found.explain(&e);
             found.problems.push(format!(
                 "config table [retention] is invalid and was ignored: {e}"
             ));
@@ -783,7 +874,10 @@ pub fn parse_document(doc: &toml::Value) -> Parsed {
         None => {}
         Some(Ok(r)) => config.redaction = r,
         Some(Err(e)) => {
-            redaction_invalid = Some(format!("config table [redaction] is invalid: {e}"));
+            redaction_invalid = Some(format!(
+                "config table [redaction] is invalid: {}",
+                found.explain(&e)
+            ));
         }
     }
     config.notify = found.section(root, "notify");
@@ -804,8 +898,13 @@ pub fn parse_document(doc: &toml::Value) -> Parsed {
     if let Some(t) = config.log.trim.as_deref()
         && t != "head"
     {
+        let value = if quote_values {
+            format!("={t:?}")
+        } else {
+            String::new()
+        };
         found.problems.push(format!(
-            "config: log.trim={t:?} is not supported (only \"head\"); using \"head\""
+            "config: log.trim{value} is not supported (only \"head\"); using \"head\""
         ));
     }
 
@@ -1087,7 +1186,8 @@ digest = "off"
 
     #[test]
     fn invalid_vocabulary_value_names_the_valid_ones() {
-        let out = parse("[global]\ncapture_mode = \"some\"\n");
+        let text = "[global]\ncapture_mode = \"some\"\n";
+        let out = parse_document_quoting(&toml::from_str(text).unwrap());
         let joined = out.warnings.join("\n");
         assert!(
             joined.contains("invalid capture mode \"some\" (valid: capped, full, off)"),
@@ -1251,5 +1351,87 @@ digest = "off"
         cfg.retention.max_age = Some(Dur(Duration::from_secs(60)));
         let text = assert_round_trips(&cfg);
         assert_eq!(text.matches('[').count(), 1, "only [retention]:\n{text}");
+    }
+
+    /// Damages a config in every place and in every value, and searches what the
+    /// runtime load says for pieces of the secrets. The messages of the TOML and
+    /// regex libraries are part of that text and can change with an upgrade.
+    #[test]
+    fn no_damage_to_the_config_makes_the_runtime_load_quote_a_secret() {
+        const SECRETS: [&str; 6] = [
+            "Qx7ZkP2vLm9R",
+            "uN8cYd3HsJ5g",
+            "Gp5rDn1yCj8S",
+            "Hw9sNq4uPc1J",
+            "Tb3gVz8aFk6X",
+            "773190486215",
+        ];
+        let [hook, password, literal, pattern, token, number] = SECRETS;
+        let config = format!(
+            "[redaction]\n\
+             literals = [\"{literal}\"]\n\
+             regex = ['{pattern}[0-9]+']\n\
+             [retention]\n\
+             max_age = \"90d\"\n\
+             [reporters.discord.d]\n\
+             webhook_url = \"https://x/{hook}\"\n\
+             [reporters.smtp.s]\n\
+             host = \"h\"\n\
+             password = \"{password}\"\n\
+             from = \"f@x\"\n\
+             [jobs.j]\n\
+             timeout = \"1h\"\n\
+             env = {{ TOKEN = \"{token}\", PIN = \"{number}\" }}\n"
+        );
+
+        let mut damaged = Vec::new();
+        for i in 0..config.len() {
+            let (before, after) = config.split_at(i);
+            damaged.push(before.to_string());
+            damaged.push(format!("{before}{}", &after[1..]));
+            for c in ["\"", "'", "\n", "[", "]", "{", "=", "\\", "#", ",", "\u{1}"] {
+                damaged.push(format!("{before}{c}{after}"));
+            }
+        }
+        let values: Vec<&str> = config
+            .lines()
+            .filter_map(|line| line.split_once(" = "))
+            .map(|(_, value)| value)
+            .collect();
+        for old in &values {
+            let replacements = SECRETS.iter().flat_map(|s| {
+                [
+                    format!("\"{s}\""),
+                    format!("[\"{s}\"]"),
+                    format!("[[\"{s}\"]]"),
+                    format!("{{ x = \"{s}\" }}"),
+                    format!("'{s}('"),
+                    format!("\"3x, expected {s}\""),
+                    s.to_string(),
+                    format!("{number}.5"),
+                ]
+            });
+            damaged.extend(replacements.map(|new| config.replacen(old, &new, 1)));
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("uatu.toml");
+        let mut explained = 0;
+        for text in &damaged {
+            std::fs::write(&path, text).unwrap();
+            let loaded = load_runtime(Some(&path));
+            let mut said = loaded.warnings.join("\n");
+            said.extend(loaded.redactor().err());
+            said.extend(loaded.retention_invalid);
+            said.extend(loaded.invalid);
+            explained += usize::from(!said.is_empty());
+            for secret in SECRETS {
+                for piece in secret.as_bytes().windows(6) {
+                    let piece = std::str::from_utf8(piece).unwrap();
+                    assert!(!said.contains(piece), "{said}\nfor:\n{text}");
+                }
+            }
+        }
+        assert!(explained > damaged.len() / 2, "{explained} were refused");
     }
 }
