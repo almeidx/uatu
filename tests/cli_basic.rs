@@ -2,10 +2,11 @@
 
 mod common;
 
-use common::TestEnv;
+use common::{TestEnv, set_limit};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -191,6 +192,62 @@ fn a_warning_is_never_cut_on_a_nearly_full_stderr() {
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).unwrap();
     assert_eq!(String::from_utf8_lossy(&bytes[held..]), "err\n");
+}
+
+#[test]
+fn a_file_size_limit_does_not_end_uatu_and_the_job_keeps_its_signals() {
+    const JOB: [&str; 3] = [
+        "sh",
+        "-c",
+        "echo ran; grep '^Sig[BIC]' /proc/self/status; exit 7",
+    ];
+    // More than the state of one run needs.
+    const STDERR_SIZE: u64 = 64 << 20;
+
+    let stderr = TestEnv::new();
+    stderr.write_config("[global]\ntypo_key = true\n");
+    let new_state = TestEnv::new();
+    let old_state = TestEnv::new();
+    old_state.run_ok(&["run", "--", "true"]);
+
+    for (what, env, limit) in [
+        ("stderr", &stderr, STDERR_SIZE),
+        ("new state directory", &new_state, 0),
+        ("old state directory", &old_state, 0),
+    ] {
+        for ignored in [false, true] {
+            let run = |mut cmd: Command| {
+                let path = env.dir.path().join("stderr");
+                let file = std::fs::File::create(&path).unwrap();
+                file.set_len(STDERR_SIZE).unwrap();
+                if limit == STDERR_SIZE {
+                    let append = std::fs::OpenOptions::new().append(true).open(&path);
+                    cmd.stderr(append.unwrap());
+                }
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if ignored {
+                            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                        }
+                        set_limit(limit, |max| libc::setrlimit(libc::RLIMIT_FSIZE, max))
+                    });
+                }
+                cmd.output().unwrap()
+            };
+            let mut bare = Command::new(JOB[0]);
+            bare.args(&JOB[1..]);
+            let mut wrapped = env.cmd(&["run", "--name", "job", "--"]);
+            wrapped.args(JOB);
+            let (bare, wrapped) = (run(bare), run(wrapped));
+            assert_eq!(bare.status.code(), Some(7));
+            assert_eq!(wrapped.status, bare.status, "{what}, ignored: {ignored}");
+            assert_eq!(
+                String::from_utf8(wrapped.stdout).unwrap(),
+                String::from_utf8(bare.stdout).unwrap(),
+                "{what}, ignored: {ignored}"
+            );
+        }
+    }
 }
 
 #[test]

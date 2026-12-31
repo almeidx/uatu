@@ -5,6 +5,8 @@
 //! Formats: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
 //! and a trailing `B` are accepted as plain bytes).
+//!
+//! `main` calls [`survive_file_size_limit`] before anything is written.
 
 use std::io::Write;
 use std::time::Duration;
@@ -27,6 +29,21 @@ pub fn error(msg: impl std::fmt::Display) {
 /// the line and glue the job's next output to it.
 pub fn stderr_line(line: impl std::fmt::Display) {
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Let a write past the file size limit (`ulimit -f`) fail with EFBIG, like
+/// any other write error. By default SIGXFSZ ends uatu, and the job loses its
+/// wrapper or never starts. A handler, because exec resets it to the default
+/// action for the job; `SIG_IGN` would be passed on. If the signal is ignored
+/// already, the job must inherit that too.
+pub fn survive_file_size_limit() {
+    extern "C" fn fail_the_write(_: libc::c_int) {}
+    unsafe {
+        let handler = fail_the_write as *const () as libc::sighandler_t;
+        if libc::signal(libc::SIGXFSZ, handler) == libc::SIG_IGN {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+    }
 }
 
 /// Declares a fieldless enum whose variants each have one canonical name
