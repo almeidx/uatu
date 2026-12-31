@@ -10,7 +10,9 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 
 use crate::config::{Config, SmtpCfg, SmtpTls};
-use crate::db::{DELIVERY_RETRY_MAX_AGE_MS, Db, DeliveryRow, DigestCohortRow, StateError};
+use crate::db::{
+    Claim, DELIVERY_RETRY_MAX_AGE_MS, Db, DeliveryRow, DigestCohortRow, Settlement, StateError,
+};
 use crate::digest::DigestMsgCtx;
 use crate::events::Event;
 use crate::liveness::Liveness;
@@ -282,75 +284,115 @@ impl<'a> DeliverCtx<'a> {
     }
 }
 
-/// Attempt one claimed delivery row (state `sending`, owned by us) and write
-/// its final state. Never returns an error: failures queue or expire. With a
-/// `deadline` (the `run` path), the attempt is cut to the time left and the
-/// state writes cannot wait for SQLite beyond it.
-fn deliver_row(ctx: &DeliverCtx, row: &DeliveryRow, deadline: Option<Instant>) {
-    let budget = attempt_budget(deadline);
-    let run_id = ("run_id", serde_json::json!(row.run_id));
+/// Hand a claim back, due again at once: nothing was attempted.
+fn released_now() -> Settlement<'static> {
+    Settlement::Released {
+        retry_at_ms: now_ms(),
+    }
+}
+
+/// What an attempt at a claimed row or cohort came to.
+enum Attempt {
+    /// A send finished, or could not start because local state was
+    /// unreadable. `totals` are the jobs and executions a digest covered.
+    Sent {
+        outcome: SendOutcome,
+        totals: Option<(u64, u64)>,
+    },
+    /// Preparation used up the post-child budget before any network I/O.
+    OutOfBudget,
+    /// Past the retry horizon.
+    TooOld,
+    /// Can never be delivered: no such reporter, run or event.
+    Undeliverable(String),
+}
+
+/// Settle a claim the way its attempt came out, and log that. Never returns
+/// an error: failures queue or expire. With a `deadline` (the `run` path) the
+/// state write cannot wait for SQLite beyond it.
+fn settle(
+    ctx: &DeliverCtx,
+    label: &str,
+    mut fields: Vec<(&str, serde_json::Value)>,
+    prior_attempts: i64,
+    attempt: Attempt,
+    deadline: Option<Instant>,
+    write: impl FnOnce(Settlement<'_>) -> Result<bool, StateError>,
+) {
+    let record = |settlement: Settlement<'_>| {
+        let _ = ctx.db.with_deadline(deadline, || write(settlement));
+    };
+    let (reason, expired) = match attempt {
+        Attempt::Sent { outcome, totals } => {
+            if let Some((jobs, executions)) = totals {
+                fields.push(("digest_jobs", serde_json::json!(jobs)));
+                fields.push(("digest_count", serde_json::json!(executions)));
+            }
+            match outcome {
+                SendOutcome::Delivered => {
+                    record(Settlement::Delivered { at_ms: now_ms() });
+                    ctx.oplog
+                        .info("delivery_succeeded", &format!("{label} delivered"), &fields);
+                }
+                SendOutcome::Failed { error, retry_after } => {
+                    let retry_at_ms = next_attempt_ms(prior_attempts, retry_after);
+                    let error = ctx.redactor.redact_str(&error);
+                    record(Settlement::Failed {
+                        retry_at_ms,
+                        error: &error,
+                    });
+                    fields.push(("next_attempt_at", serde_json::json!(rfc3339(retry_at_ms))));
+                    ctx.oplog.warn(
+                        "delivery_failed",
+                        &format!("{label} failed: {error}"),
+                        &fields,
+                    );
+                }
+            }
+            return;
+        }
+        Attempt::OutOfBudget => {
+            record(released_now());
+            return;
+        }
+        Attempt::TooOld => (
+            "retry max age (7d) exceeded".to_string(),
+            format!("{label} expired after 7d"),
+        ),
+        Attempt::Undeliverable(reason) => {
+            let reason = ctx.redactor.redact_str(&reason);
+            let expired = format!("{label}: {reason}");
+            (reason, expired)
+        }
+    };
+    record(Settlement::Expired { reason: &reason });
+    ctx.oplog.warn("delivery_expired", &expired, &fields);
+}
+
+/// Attempt one claimed row and settle it.
+fn deliver_row(ctx: &DeliverCtx, claim: &Claim<'_, DeliveryRow>, deadline: Option<Instant>) {
+    let label = format!("{} via {}", claim.event, claim.reporter);
+    let run_id = ("run_id", serde_json::json!(claim.run_id));
     ctx.oplog.info(
         "delivery_attempted",
-        &format!("attempting {} via {}", row.event, row.reporter),
+        &format!("attempting {label}"),
         &[
             run_id.clone(),
-            ("job_id", serde_json::json!(row.job_id)),
-            ("reporter", serde_json::json!(row.reporter)),
-            ("attempt", serde_json::json!(row.attempt_count + 1)),
+            ("job_id", serde_json::json!(claim.job_id)),
+            ("reporter", serde_json::json!(claim.reporter)),
+            ("attempt", serde_json::json!(claim.attempt_count + 1)),
         ],
     );
-
-    if now_ms().saturating_sub(row.created_ms) > DELIVERY_RETRY_MAX_AGE_MS {
-        let _ = ctx.db.with_deadline(deadline, || {
-            ctx.db
-                .delivery_expired(row.id, "retry max age (7d) exceeded")
-        });
-        ctx.oplog.warn(
-            "delivery_expired",
-            &format!("{} via {} expired after 7d", row.event, row.reporter),
-            &[run_id],
-        );
-        return;
-    }
-
-    match attempt_send(ctx, row, budget, deadline) {
-        Ok(SendOutcome::Delivered) => {
-            let _ = ctx
-                .db
-                .with_deadline(deadline, || ctx.db.delivery_delivered(row.id, now_ms()));
-            ctx.oplog.info(
-                "delivery_succeeded",
-                &format!("{} via {} delivered", row.event, row.reporter),
-                &[run_id],
-            );
-        }
-        Ok(SendOutcome::Failed { error, retry_after }) => {
-            let next = next_attempt_ms(row.attempt_count, retry_after);
-            let error = ctx.redactor.redact_str(&error);
-            let _ = ctx
-                .db
-                .with_deadline(deadline, || ctx.db.delivery_queued(row.id, next, &error));
-            ctx.oplog.warn(
-                "delivery_failed",
-                &format!("{} via {} failed: {error}", row.event, row.reporter),
-                &[
-                    run_id,
-                    ("next_attempt_at", serde_json::json!(rfc3339(next))),
-                ],
-            );
-        }
-        Err(permanent) => {
-            let permanent = ctx.redactor.redact_str(&permanent);
-            let _ = ctx
-                .db
-                .with_deadline(deadline, || ctx.db.delivery_expired(row.id, &permanent));
-            ctx.oplog.warn(
-                "delivery_expired",
-                &format!("{} via {}: {permanent}", row.event, row.reporter),
-                &[run_id],
-            );
-        }
-    }
+    let attempt = attempt_row(ctx, claim, deadline);
+    settle(
+        ctx,
+        &label,
+        vec![run_id],
+        claim.attempt_count,
+        attempt,
+        deadline,
+        |settlement| ctx.db.settle_delivery(claim, settlement),
+    );
 }
 
 /// Attempt rows inserted already claimed by this wrapper. Once `deadline`
@@ -360,42 +402,44 @@ fn deliver_row(ctx: &DeliverCtx, row: &DeliveryRow, deadline: Option<Instant>) {
 pub fn deliver_claimed(
     db: &Db,
     ctx: Option<&DeliverCtx>,
-    rows: &[DeliveryRow],
+    claims: &[Claim<'_, DeliveryRow>],
     deadline: Option<Instant>,
 ) {
-    for row in rows {
+    for claim in claims {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return;
         }
         match ctx {
-            Some(ctx) => deliver_row(ctx, row, deadline),
+            Some(ctx) => deliver_row(ctx, claim, deadline),
             None => {
-                let _ = db.with_deadline(deadline, || db.delivery_requeue(row.id, now_ms()));
+                let _ = db.with_deadline(deadline, || db.settle_delivery(claim, released_now()));
             }
         }
     }
 }
 
-/// Err(_) means permanently undeliverable (no such reporter/run/event).
-fn attempt_send(
-    ctx: &DeliverCtx,
-    row: &DeliveryRow,
-    budget: Duration,
-    deadline: Option<Instant>,
-) -> Result<SendOutcome, String> {
+fn attempt_row(ctx: &DeliverCtx, row: &DeliveryRow, deadline: Option<Instant>) -> Attempt {
+    let budget = attempt_budget(deadline);
+    if now_ms().saturating_sub(row.created_ms) > DELIVERY_RETRY_MAX_AGE_MS {
+        return Attempt::TooOld;
+    }
     let Some(event) = Event::parse(&row.event) else {
-        return Err(format!("unknown event {:?}", row.event));
+        return Attempt::Undeliverable(format!("unknown event {:?}", row.event));
+    };
+    let sent = |outcome| Attempt::Sent {
+        outcome,
+        totals: None,
     };
     let run = match ctx
         .db
         .with_deadline(deadline, || ctx.db.get_run(&row.run_id))
     {
         Ok(Some(run)) => run,
-        Ok(None) => return Err("run row no longer exists".to_string()),
-        Err(e) => return Ok(SendOutcome::failed(format!("cannot read run: {e}"))),
+        Ok(None) => return Attempt::Undeliverable("run row no longer exists".to_string()),
+        Err(e) => return sent(SendOutcome::failed(format!("cannot read run: {e}"))),
     };
     let Some(reporter) = ctx.cfg.reporter(&row.reporter) else {
-        return Err(format!("reporter {:?} is not configured", row.reporter));
+        return Attempt::Undeliverable(format!("reporter {:?} is not configured", row.reporter));
     };
 
     let now = now_ms();
@@ -413,15 +457,11 @@ fn attempt_send(
         include_tails,
     ))
     .render(reporter);
-    Ok(ctx.sender.send(&rendered, budget))
+    sent(ctx.sender.send(&rendered, budget))
 }
 
-fn deliver_digest_claim(
-    ctx: &DeliverCtx,
-    claim: &DigestCohortRow,
-    me: &Liveness,
-    deadline: Option<Instant>,
-) {
+/// Attempt one claimed cohort and settle it with its members.
+fn deliver_digest(ctx: &DeliverCtx, claim: &Claim<'_, DigestCohortRow>, deadline: Option<Instant>) {
     let reporter = ("reporter", serde_json::json!(claim.reporter));
     ctx.oplog.info(
         "delivery_attempted",
@@ -431,114 +471,54 @@ fn deliver_digest_claim(
             ("attempt", serde_json::json!(claim.attempt_count + 1)),
         ],
     );
-
-    if now_ms().saturating_sub(claim.end_ms) > DELIVERY_RETRY_MAX_AGE_MS {
-        let _ = ctx.db.with_deadline(deadline, || {
-            ctx.db
-                .digest_cohort_expired(claim.id, me, "retry max age (7d) exceeded")
-        });
-        ctx.oplog.warn(
-            "delivery_expired",
-            &format!(
-                "{} digest via {} expired after 7d",
-                claim.event, claim.reporter
-            ),
-            &[reporter],
-        );
-        return;
-    }
-
-    match attempt_send_digest(ctx, claim, me, deadline) {
-        Ok(Some((SendOutcome::Delivered, jobs, executions))) => {
-            let _ = ctx.db.with_deadline(deadline, || {
-                ctx.db.digest_cohort_delivered(claim.id, me, now_ms())
-            });
-            ctx.oplog.info(
-                "delivery_succeeded",
-                &format!("{} digest via {} delivered", claim.event, claim.reporter),
-                &[
-                    reporter,
-                    ("digest_jobs", serde_json::json!(jobs)),
-                    ("digest_count", serde_json::json!(executions)),
-                ],
-            );
-        }
-        Ok(Some((SendOutcome::Failed { error, retry_after }, jobs, executions))) => {
-            let next = next_attempt_ms(claim.attempt_count, retry_after);
-            let error = ctx.redactor.redact_str(&error);
-            let _ = ctx.db.with_deadline(deadline, || {
-                ctx.db.digest_cohort_queued(claim.id, me, next, &error)
-            });
-            ctx.oplog.warn(
-                "delivery_failed",
-                &format!(
-                    "{} digest via {} failed: {error}",
-                    claim.event, claim.reporter
-                ),
-                &[
-                    reporter,
-                    ("digest_jobs", serde_json::json!(jobs)),
-                    ("digest_count", serde_json::json!(executions)),
-                    ("next_attempt_at", serde_json::json!(rfc3339(next))),
-                ],
-            );
-        }
-        Ok(None) => {
-            // Aggregate loading/rendering consumed the remaining post-child
-            // budget. Reopen the cohort without counting a network attempt.
-            let _ = ctx.db.with_deadline(deadline, || {
-                ctx.db.digest_cohort_requeue(claim.id, me, now_ms())
-            });
-        }
-        Err(permanent) => {
-            let permanent = ctx.redactor.redact_str(&permanent);
-            let _ = ctx.db.with_deadline(deadline, || {
-                ctx.db.digest_cohort_expired(claim.id, me, &permanent)
-            });
-            ctx.oplog.warn(
-                "delivery_expired",
-                &format!("{} digest via {}: {permanent}", claim.event, claim.reporter),
-                &[reporter],
-            );
-        }
-    }
+    let attempt = attempt_digest(ctx, claim, deadline);
+    settle(
+        ctx,
+        &format!("{} digest via {}", claim.event, claim.reporter),
+        vec![reporter],
+        claim.attempt_count,
+        attempt,
+        deadline,
+        |settlement| {
+            let members = ctx.db.settle_digest_cohort(claim, settlement)?;
+            Ok(members.is_some())
+        },
+    );
 }
 
-/// `Err` means permanently undeliverable. `Ok(None)` means aggregate
-/// preparation exhausted the post-child deadline before network I/O began.
-/// Otherwise the outcome with the job and execution totals it covered.
-fn attempt_send_digest(
+fn attempt_digest(
     ctx: &DeliverCtx,
-    claim: &DigestCohortRow,
-    me: &Liveness,
+    claim: &Claim<'_, DigestCohortRow>,
     deadline: Option<Instant>,
-) -> Result<Option<(SendOutcome, u64, u64)>, String> {
+) -> Attempt {
+    if now_ms().saturating_sub(claim.end_ms) > DELIVERY_RETRY_MAX_AGE_MS {
+        return Attempt::TooOld;
+    }
     if claim.event != Event::Digest.as_str() {
-        return Err(format!(
+        return Attempt::Undeliverable(format!(
             "digest delivery does not support event {:?}",
             claim.event
         ));
     }
     let Some(reporter) = ctx.cfg.reporter(&claim.reporter) else {
-        return Err(format!("reporter {:?} is not configured", claim.reporter));
+        return Attempt::Undeliverable(format!("reporter {:?} is not configured", claim.reporter));
     };
 
     let summary = match ctx
         .db
-        .with_deadline(deadline, || ctx.db.digest_summary(claim.id, me))
+        .with_deadline(deadline, || ctx.db.digest_summary(claim))
     {
         Ok(summary) => summary,
-        Err(_) if attempt_budget(deadline).is_zero() => return Ok(None),
+        Err(_) if attempt_budget(deadline).is_zero() => return Attempt::OutOfBudget,
         Err(e) => {
-            return Ok(Some((
-                SendOutcome::failed(format!("cannot load digest aggregate: {e}")),
-                0,
-                0,
-            )));
+            return Attempt::Sent {
+                outcome: SendOutcome::failed(format!("cannot load digest aggregate: {e}")),
+                totals: Some((0, 0)),
+            };
         }
     };
     if summary.total_executions == 0 {
-        return Err("digest contains no existing terminal run rows".to_string());
+        return Attempt::Undeliverable("digest contains no existing terminal run rows".to_string());
     }
 
     let rendered = Notification::Digest(&DigestMsgCtx {
@@ -552,13 +532,12 @@ fn attempt_send_digest(
     .render(reporter);
     let budget = attempt_budget(deadline);
     if budget.is_zero() {
-        return Ok(None);
+        return Attempt::OutOfBudget;
     }
-    Ok(Some((
-        ctx.sender.send(&rendered, budget),
-        summary.total_jobs,
-        summary.total_executions,
-    )))
+    Attempt::Sent {
+        outcome: ctx.sender.send(&rendered, budget),
+        totals: Some((summary.total_jobs, summary.total_executions)),
+    }
 }
 
 /// Claim and deliver all due queued rows, immediate alerts before periodic
@@ -586,24 +565,23 @@ pub fn deliver_due(
     let due = ctx
         .db
         .with_deadline(deadline, || ctx.db.due_deliveries(now_ms(), scan_limit))?;
-    for row in due {
+    for id in due {
         if expired() {
             return Ok(()); // remaining rows stay queued and due
         }
-        match ctx
+        let Ok(Some(claim)) = ctx
             .db
-            .with_deadline(deadline, || ctx.db.claim_delivery(row.id, me))
-        {
-            Ok(true) => {}
-            _ => continue, // someone else took it
-        }
+            .with_deadline(deadline, || ctx.db.claim_delivery(id, me, now_ms()))
+        else {
+            continue; // someone else took it
+        };
         if attempt_budget(deadline).is_zero() {
             let _ = ctx
                 .db
-                .with_deadline(deadline, || ctx.db.delivery_requeue(row.id, now_ms()));
+                .with_deadline(deadline, || ctx.db.settle_delivery(&claim, released_now()));
             return Ok(());
         }
-        deliver_row(ctx, &row, deadline);
+        deliver_row(ctx, &claim, deadline);
     }
 
     if expired() {
@@ -616,21 +594,20 @@ pub fn deliver_due(
         if expired() {
             return Ok(());
         }
-        let claim = match ctx.db.with_deadline(deadline, || {
+        let Ok(Some(claim)) = ctx.db.with_deadline(deadline, || {
             ctx.db.claim_digest_cohort(cohort.id, me, now_ms())
-        }) {
-            Ok(Some(claim)) => claim,
-            _ => continue,
+        }) else {
+            continue;
         };
         // Close the insertion race between listing and claiming without
         // running aggregate queries for a cohort that crossed the bound.
         if max_members.is_some_and(|max| claim.member_count > max) {
             let _ = ctx.db.with_deadline(deadline, || {
-                ctx.db.digest_cohort_requeue(claim.id, me, now_ms())
+                ctx.db.settle_digest_cohort(&claim, released_now())
             });
             continue;
         }
-        deliver_digest_claim(ctx, &claim, me, deadline);
+        deliver_digest(ctx, &claim, deadline);
     }
     Ok(())
 }

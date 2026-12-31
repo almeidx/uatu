@@ -7,13 +7,8 @@
 use crate::config::Config;
 use crate::db::{Db, RunStatus, StateError};
 use crate::events::{self, Event};
-use crate::liveness::Liveness;
 use crate::oplog::OpLog;
 use crate::util::now_ms;
-
-fn dead(owner: &Option<Liveness>) -> bool {
-    !owner.as_ref().is_some_and(Liveness::is_alive)
-}
 
 pub fn reconcile(db: &Db, cfg: &Config, oplog: &OpLog) -> Result<(), StateError> {
     let now = now_ms();
@@ -68,7 +63,7 @@ pub fn reconcile(db: &Db, cfg: &Config, oplog: &OpLog) -> Result<(), StateError>
     }
 
     for d in db.sending_deliveries()? {
-        if dead(&d.owner) && db.delivery_requeue(d.id, now).is_ok() {
+        if matches!(db.requeue_orphaned_delivery(&d, now), Ok(true)) {
             oplog.warn(
                 "queue_orphan_requeued",
                 &format!(
@@ -83,11 +78,8 @@ pub fn reconcile(db: &Db, cfg: &Config, oplog: &OpLog) -> Result<(), StateError>
     // Digest ownership lives on the cohort row: one record per aggregate
     // rather than one per execution membership.
     for cohort in db.sending_digest_cohorts()? {
-        let Some(owner) = cohort.owner.as_ref().filter(|owner| !owner.is_alive()) else {
-            continue;
-        };
-        match db.digest_cohort_requeue(cohort.id, owner, now) {
-            Ok(count) if count > 0 => oplog.warn(
+        match db.requeue_orphaned_cohort(&cohort, now) {
+            Ok(Some(count)) if count > 0 => oplog.warn(
                 "queue_orphan_requeued",
                 &format!(
                     "orphaned {} digest via {} requeued",

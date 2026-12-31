@@ -707,31 +707,328 @@ fn limited_due_digest_query_filters_oversized_before_limit() {
     assert_eq!(opportunistic[0].id, cohorts[1]);
 }
 
+/// An owner that is dead on any machine: its boot id is not a real one.
+fn dead_owner(pid: i32) -> Liveness {
+    Liveness {
+        pid,
+        start_ticks: 20,
+        boot_id: "boot-a".into(),
+    }
+}
+
+/// Everything a claim or settlement may change on one row of `table`:
+/// `state attempts next delivered error pid/ticks/boot`, `-` for NULL.
+fn lifecycle(db: &Db, table: &str, id: i64) -> String {
+    let sql = format!(
+        r#"SELECT concat_ws(' ', state, attempt_count, COALESCE(next_attempt_ms, '-'),
+  COALESCE(delivered_ms, '-'), COALESCE(last_error, '-'),
+  concat_ws('/', COALESCE(owner_pid, '-'), COALESCE(owner_start_ticks, '-'),
+    COALESCE(owner_boot_id, '-')))
+FROM {table} WHERE id=?1"#
+    );
+    db.conn
+        .query_row(&sql, params![id], |row| row.get(0))
+        .unwrap()
+}
+
+const RELEASED: Settlement<'static> = Settlement::Released { retry_at_ms: 700 };
+
+/// Every operation on a delivery or a cohort. `me` is `dead_owner(10)`.
+const OPERATIONS: [(&str, Option<Settlement<'static>>); 7] = [
+    ("claim", None),
+    ("deliver", Some(Settlement::Delivered { at_ms: 600 })),
+    (
+        "fail",
+        Some(Settlement::Failed {
+            retry_at_ms: 900,
+            error: "boom",
+        }),
+    ),
+    ("release", Some(RELEASED)),
+    ("expire", Some(Settlement::Expired { reason: "gave-up" })),
+    // Reconcile, with what it lists now and with what it listed while `me`
+    // still held the row.
+    ("requeue", None),
+    ("late requeue", None),
+];
+
+/// Every state, as assignments over a row that `me` has just claimed. The
+/// operations run at 500.
+fn delivery_states() -> [(&'static str, String); 8] {
+    let owned = |owner: &Liveness| {
+        format!(
+            "owner_pid={}, owner_start_ticks={}, owner_boot_id='{}'",
+            owner.pid, owner.start_ticks, owner.boot_id
+        )
+    };
+    let nobody = "owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL";
+    [
+        ("due", format!("state='queued', {nobody}")),
+        (
+            "not due",
+            format!("state='queued', next_attempt_ms=501, {nobody}"),
+        ),
+        (
+            "mine",
+            format!("state='sending', {}", owned(&dead_owner(10))),
+        ),
+        (
+            "taken",
+            format!("state='sending', {}", owned(&dead_owner(11))),
+        ),
+        (
+            "taken, alive",
+            format!("state='sending', {}", owned(&crate::liveness::current())),
+        ),
+        (
+            "ownerless",
+            format!("state='sending', {nobody}, owner_pid=10"),
+        ),
+        (
+            "delivered",
+            format!("state='delivered', delivered_ms=450, last_error=NULL, {nobody}"),
+        ),
+        ("expired", format!("state='expired', {nobody}")),
+    ]
+}
+
 #[test]
 fn delivery_state_machine() {
-    let (_d, db) = test_db();
-    db.insert_fixture_run(&RunRow::fixture("R1", "j", RunStatus::Failure, 100))
-        .unwrap();
-    let owner = crate::liveness::Liveness {
-        pid: 1,
-        start_ticks: 2,
-        boot_id: "b".into(),
+    let me = dead_owner(10);
+    let claimer = dead_owner(12);
+    for (state, assignments) in delivery_states() {
+        for (operation, settlement) in OPERATIONS {
+            let (dir, db) = test_db();
+            let other = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+            let id = db
+                .enqueue_delivery("R1", "j", "failure", "discord.d", 400)
+                .unwrap();
+            let mine = db.claim_delivery(id, &me, 400).unwrap().unwrap();
+            other
+                .conn
+                .execute_batch(&format!(
+                    "UPDATE deliveries SET attempt_count=2, last_error='old', {assignments}"
+                ))
+                .unwrap();
+            let before = lifecycle(&db, "deliveries", id);
+
+            let applied = match (operation, settlement) {
+                (_, Some(settlement)) => db.settle_delivery(&mine, settlement).unwrap(),
+                ("claim", _) => match db.claim_delivery(id, &claimer, 500).unwrap() {
+                    Some(claim) => {
+                        assert_eq!(claim.attempt_count, 2, "the row as it is now");
+                        true
+                    }
+                    None => false,
+                },
+                ("late requeue", _) => db.requeue_orphaned_delivery(&mine, 700).unwrap(),
+                _ => db
+                    .sending_deliveries()
+                    .unwrap()
+                    .iter()
+                    .any(|row| db.requeue_orphaned_delivery(row, 700).unwrap()),
+            };
+
+            let after = match (state, operation) {
+                ("due", "claim") => Some("sending 2 400 - old 12/20/boot-a"),
+                ("mine", "deliver") => Some("delivered 3 400 600 - -/-/-"),
+                ("mine", "fail") => Some("queued 3 900 - boom -/-/-"),
+                ("mine", "expire") => Some("expired 2 400 - gave-up -/-/-"),
+                ("mine", "release" | "requeue" | "late requeue")
+                | ("taken" | "ownerless", "requeue") => Some("queued 2 700 - old -/-/-"),
+                _ => None,
+            };
+            assert_eq!(applied, after.is_some(), "{operation} on {state}");
+            assert_eq!(
+                lifecycle(&db, "deliveries", id),
+                after.unwrap_or(&before),
+                "{operation} on {state}"
+            );
+        }
+    }
+}
+
+/// The same table for a cohort of two: one member `me` claimed with it, and
+/// one that queued up behind that claim.
+#[test]
+fn digest_cohort_state_machine() {
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 400,
     };
+    let me = dead_owner(10);
+    let claimer = dead_owner(12);
+    for (state, assignments) in delivery_states() {
+        for (operation, settlement) in OPERATIONS {
+            let (dir, db) = test_db();
+            let other = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+            let member = queue_digest(&db, "R1", "j", "discord.d", 10, 400, &digest).unwrap();
+            let cohort = db.due_digest_cohorts(400, None, None).unwrap()[0].id;
+            let mine = db.claim_digest_cohort(cohort, &me, 400).unwrap().unwrap();
+            let late = queue_digest(&other, "R2", "j", "discord.d", 10, 400, &digest).unwrap();
+            other
+                .conn
+                .execute_batch(&format!(
+                    r#"UPDATE digest_cohorts SET attempt_count=2, last_error='old', {assignments};
+UPDATE deliveries SET attempt_count=2, last_error='old', {assignments} WHERE id={member};
+UPDATE deliveries SET state='expired' WHERE id={late}
+  AND (SELECT state FROM digest_cohorts) IN ('delivered', 'expired');"#
+                ))
+                .unwrap();
+            let snapshot = || {
+                [
+                    lifecycle(&db, "digest_cohorts", cohort),
+                    lifecycle(&db, "deliveries", member),
+                    lifecycle(&db, "deliveries", late),
+                ]
+            };
+            let before = snapshot();
+
+            let members = match (operation, settlement) {
+                (_, Some(settlement)) => db.settle_digest_cohort(&mine, settlement).unwrap(),
+                ("claim", _) => {
+                    db.claim_digest_cohort(cohort, &claimer, 500)
+                        .unwrap()
+                        .map(|claim| {
+                            assert_eq!(claim.attempt_count, 2, "the cohort as it is now");
+                            2
+                        })
+                }
+                ("late requeue", _) => db.requeue_orphaned_cohort(&mine, 700).unwrap(),
+                _ => db
+                    .sending_digest_cohorts()
+                    .unwrap()
+                    .iter()
+                    .find_map(|row| db.requeue_orphaned_cohort(row, 700).unwrap()),
+            };
+
+            let after = match (state, operation) {
+                ("due", "claim") => Some([
+                    "sending 2 400 - old 12/20/boot-a",
+                    "sending 2 400 - old 12/20/boot-a",
+                    "sending 0 400 - - 12/20/boot-a",
+                ]),
+                ("mine", "deliver") => Some([
+                    "delivered 3 - 600 - -/-/-",
+                    "delivered 3 400 600 - -/-/-",
+                    "expired 0 400 - digest cohort delivered before late membership could be included -/-/-",
+                ]),
+                ("mine", "fail") => Some([
+                    "queued 3 900 - boom -/-/-",
+                    "queued 3 900 - boom -/-/-",
+                    "queued 0 900 - boom -/-/-",
+                ]),
+                ("mine", "expire") => Some([
+                    "expired 2 - - gave-up -/-/-",
+                    "expired 2 400 - gave-up -/-/-",
+                    "expired 0 400 - gave-up -/-/-",
+                ]),
+                ("mine", "release" | "requeue" | "late requeue")
+                | ("taken" | "ownerless", "requeue") => Some([
+                    "queued 2 700 - old -/-/-",
+                    "queued 2 700 - old -/-/-",
+                    "queued 0 700 - - -/-/-",
+                ]),
+                _ => None,
+            };
+            let covered = after.map(|_| if operation == "deliver" { 1 } else { 2 });
+            assert_eq!(members, covered, "{operation} on {state}");
+            assert_eq!(
+                snapshot(),
+                after.map_or(before, |rows| rows.map(String::from)),
+                "{operation} on {state}"
+            );
+            assert_eq!(
+                get_digest_cohort(&db, cohort)
+                    .unwrap()
+                    .unwrap()
+                    .member_count,
+                2
+            );
+        }
+    }
+}
+
+/// Reconcile runs without the flush lock, so between its listing and its
+/// requeue another process can requeue the row, claim it and deliver it.
+#[test]
+fn late_orphan_requeue_leaves_a_reclaimed_or_delivered_row_alone() {
+    let (dir, late) = test_db();
+    let other = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+    let dead = dead_owner(10);
+    let live = crate::liveness::current();
+    let orphan = late
+        .insert_claimed_delivery("R1", "j", "failure", "discord.d", 100, &dead)
+        .unwrap();
+    let listed = &late.sending_deliveries().unwrap()[0];
+
+    assert!(other.requeue_orphaned_delivery(listed, 200).unwrap());
+    let claim = other
+        .claim_delivery(orphan.id, &live, 200)
+        .unwrap()
+        .unwrap();
+    let held = lifecycle(&other, "deliveries", orphan.id);
+    assert!(!late.requeue_orphaned_delivery(listed, 300).unwrap());
+    assert!(
+        !late.settle_delivery(&orphan, RELEASED).unwrap(),
+        "the previous owner's claim is void"
+    );
+    assert_eq!(lifecycle(&late, "deliveries", orphan.id), held);
+
+    let delivered = Settlement::Delivered { at_ms: 400 };
+    assert!(other.settle_delivery(&claim, delivered).unwrap());
+    assert!(!late.requeue_orphaned_delivery(listed, 500).unwrap());
+    assert!(
+        !other.settle_delivery(&claim, RELEASED).unwrap(),
+        "a claim settles once"
+    );
+    assert_eq!(
+        lifecycle(&late, "deliveries", orphan.id),
+        "delivered 1 200 400 - -/-/-"
+    );
+}
+
+/// A listing can be out of date by the time its rows are claimed.
+#[test]
+fn claim_respects_a_retry_scheduled_since_the_listing() {
+    let (dir, db) = test_db();
+    let other = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+    let (me, them) = (dead_owner(10), dead_owner(11));
     let id = db
         .enqueue_delivery("R1", "j", "failure", "discord.d", 100)
         .unwrap();
-    assert!(db.claim_delivery(id, &owner).unwrap());
-    assert!(!db.claim_delivery(id, &owner).unwrap(), "already sending");
-    db.delivery_queued(id, 500, "boom").unwrap();
-    let row = db.get_delivery(id).unwrap().unwrap();
-    assert_eq!(row.state, DeliveryState::Queued);
-    assert_eq!(row.attempt_count, 1);
-    assert_eq!(row.next_attempt_ms, Some(500));
-    assert!(db.claim_delivery(id, &owner).unwrap());
-    db.delivery_delivered(id, 600).unwrap();
-    let row = db.get_delivery(id).unwrap().unwrap();
-    assert_eq!(row.state, DeliveryState::Delivered);
-    assert_eq!(row.delivered_ms, Some(600));
+    assert_eq!(db.due_deliveries(100, None).unwrap(), [id]);
+
+    let theirs = other.claim_delivery(id, &them, 100).unwrap().unwrap();
+    let failed = Settlement::Failed {
+        retry_at_ms: 500,
+        error: "boom",
+    };
+    assert!(other.settle_delivery(&theirs, failed).unwrap());
+
+    assert!(db.claim_delivery(id, &me, 499).unwrap().is_none());
+    let claim = db.claim_delivery(id, &me, 500).unwrap().unwrap();
+    assert_eq!(claim.attempt_count, 1, "their attempt counts for ours");
+}
+
+#[test]
+fn digest_members_move_only_with_their_cohort() {
+    let (_d, db) = test_db();
+    let digest = DeliveryDigest {
+        period: "daily".into(),
+        start_ms: 0,
+        end_ms: 400,
+    };
+    let me = dead_owner(10);
+    let member = queue_digest(&db, "R1", "j", "discord.d", 10, 400, &digest).unwrap();
+    assert!(db.claim_delivery(member, &me, 400).unwrap().is_none());
+
+    let cohort = db.due_digest_cohorts(400, None, None).unwrap()[0].id;
+    db.claim_digest_cohort(cohort, &me, 400).unwrap().unwrap();
+    let row = db.get_delivery(member).unwrap().unwrap();
+    assert_eq!(row.state, DeliveryState::Sending);
+    assert!(!db.requeue_orphaned_delivery(&row, 500).unwrap());
 }
 
 #[test]
@@ -836,8 +1133,9 @@ fn batch_digest_insert_separates_reporters_and_preserves_tombstones() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        db.digest_cohort_delivered(claim.id, &owner, 1_100).unwrap(),
-        1
+        db.settle_digest_cohort(&claim, Settlement::Delivered { at_ms: 1_100 })
+            .unwrap(),
+        Some(1)
     );
 
     db.insert_fixture_run(&RunRow::fixture("R2", "job-b", RunStatus::Failure, 200))
@@ -976,11 +1274,6 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         start_ticks: 20,
         boot_id: "boot-a".into(),
     };
-    let other_owner = crate::liveness::Liveness {
-        pid: 11,
-        start_ticks: 21,
-        boot_id: "boot-a".into(),
-    };
 
     let cohort_id = db
         .get_delivery(ids[0])
@@ -1002,17 +1295,11 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.member_count, 2);
-    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    let aggregate = db.digest_summary(&claim).unwrap();
     assert_eq!(aggregate.total_jobs, 2);
     assert_eq!(aggregate.total_executions, 2);
     assert_eq!(aggregate.statuses.success, 1);
     assert_eq!(aggregate.statuses.failure, 1);
-    assert_eq!(
-        db.digest_cohort_delivered(claim.id, &other_owner, 600)
-            .unwrap(),
-        0,
-        "a different owner cannot finalize the group"
-    );
 
     db.insert_fixture_run(&RunRow::fixture("R4", "job-d", RunStatus::Success, 400))
         .unwrap();
@@ -1029,20 +1316,27 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         3
     );
     assert_eq!(
-        db.digest_cohort_queued(claim.id, &owner, 900, "temporary")
-            .unwrap(),
-        3
+        db.settle_digest_cohort(
+            &claim,
+            Settlement::Failed {
+                retry_at_ms: 900,
+                error: "temporary",
+            },
+        )
+        .unwrap(),
+        Some(3)
     );
     let retry = db
         .claim_digest_cohort(cohort_id, &owner, 900)
         .unwrap()
         .unwrap();
     assert_eq!(retry.member_count, 3);
-    let aggregate = db.digest_summary(retry.id, &owner).unwrap();
+    let aggregate = db.digest_summary(&retry).unwrap();
     assert_eq!(aggregate.total_executions, 3);
     assert_eq!(
-        db.digest_cohort_delivered(retry.id, &owner, 1_000).unwrap(),
-        3
+        db.settle_digest_cohort(&retry, Settlement::Delivered { at_ms: 1_000 })
+            .unwrap(),
+        Some(3)
     );
 
     let other_cohort_id = db
@@ -1069,9 +1363,9 @@ fn digest_claim_and_outcomes_are_atomic_across_jobs() {
         2
     );
     assert_eq!(
-        db.digest_cohort_delivered(other_claim.id, &owner, 1_000)
+        db.settle_digest_cohort(&other_claim, Settlement::Delivered { at_ms: 1_000 })
             .unwrap(),
-        1
+        Some(1)
     );
     let other_late = db.get_delivery(other_late_id).unwrap().unwrap();
     assert_eq!(other_late.state, DeliveryState::Expired);
@@ -1141,7 +1435,7 @@ fn digest_aggregate_reads_are_exact_and_bounded() {
         .unwrap()
         .unwrap();
     assert_eq!(claim.member_count, 350);
-    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    let aggregate = db.digest_summary(&claim).unwrap();
     assert_eq!(aggregate.total_jobs, 70);
     assert_eq!(aggregate.total_executions, 350);
     assert_eq!(aggregate.problem_executions(), 210);
@@ -1215,7 +1509,7 @@ fn digest_problem_details_use_capacity_beyond_job_summary_limit() {
         .claim_digest_cohort(cohort_id.unwrap(), &owner, 1_000)
         .unwrap()
         .unwrap();
-    let aggregate = db.digest_summary(claim.id, &owner).unwrap();
+    let aggregate = db.digest_summary(&claim).unwrap();
     assert_eq!(aggregate.job_summaries.len(), DIGEST_MAX_JOB_SUMMARIES);
     assert_eq!(aggregate.problem_details.len(), 70);
     assert_eq!(aggregate.problem_details[0].job_id, "job-000");
@@ -1259,16 +1553,10 @@ fn digest_orphan_requeue_is_owner_scoped_and_idempotent() {
     let sending_cohorts = db.sending_digest_cohorts().unwrap();
     assert_eq!(sending_cohorts.len(), 1);
     let sending = &sending_cohorts[0];
-    let sending_owner = sending.owner.as_ref().unwrap();
+    assert_eq!(db.requeue_orphaned_cohort(sending, 600).unwrap(), Some(1));
     assert_eq!(
-        db.digest_cohort_requeue(sending.id, sending_owner, 600)
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        db.digest_cohort_requeue(sending.id, sending_owner, 600)
-            .unwrap(),
-        0,
+        db.requeue_orphaned_cohort(sending, 600).unwrap(),
+        None,
         "reconcile may encounter several stale member snapshots"
     );
     let cohort = get_digest_cohort(&db, cohort_id).unwrap().unwrap();
@@ -1280,9 +1568,14 @@ fn digest_orphan_requeue_is_owner_scoped_and_idempotent() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        db.digest_cohort_expired(claim.id, &owner, "permanent")
-            .unwrap(),
-        1
+        db.settle_digest_cohort(
+            &claim,
+            Settlement::Expired {
+                reason: "permanent"
+            }
+        )
+        .unwrap(),
+        Some(1)
     );
     assert_eq!(
         get_digest_cohort(&db, cohort_id).unwrap().unwrap().state,

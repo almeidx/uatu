@@ -1,9 +1,14 @@
-//! Immediate delivery rows: one row per (run, event, reporter),
-//! moving `queued → sending → delivered | expired`, with `sending` owned by
-//! one wrapper. Digest memberships share this table but are driven through
-//! their cohort (see `cohorts`).
+//! Immediate delivery rows: one row per (run, event, reporter). Digest
+//! memberships share this table but are driven through their cohort (see
+//! `cohorts`), which moves through the same states the same way:
+//!
+//! - `queued → sending` only by claiming, which yields a [`Claim`];
+//! - `sending → queued | delivered | expired` only by a [`Settlement`], from
+//!   the owner's [`Claim`] or, once that owner is dead, by orphan requeue.
+//!
+//! `delivered` and `expired` are final.
 
-use rusqlite::params;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Db, StateError, owner_columns, owner_from_row};
 use crate::liveness::Liveness;
@@ -16,6 +21,101 @@ crate::util::string_enum! {
         Sending => "sending",
         Delivered => "delivered",
         Expired => "expired",
+    }
+}
+
+/// A row or cohort that `owner` moved to `sending`, as it was then. Only
+/// claiming constructs one, and settling requires one. It is no lock: other
+/// processes may still see the owner as dead and requeue the row, so every
+/// settlement checks the owner again and reports whether it applied.
+#[derive(Debug)]
+pub struct Claim<'a, Row> {
+    pub(super) row: Row,
+    pub(super) owner: &'a Liveness,
+}
+
+impl<Row> std::ops::Deref for Claim<'_, Row> {
+    type Target = Row;
+
+    fn deref(&self) -> &Row {
+        &self.row
+    }
+}
+
+/// How a `sending` row or cohort leaves that state.
+#[derive(Clone, Copy, Debug)]
+pub enum Settlement<'a> {
+    Delivered {
+        at_ms: i64,
+    },
+    /// The attempt failed: counted, and queued again for `retry_at_ms`.
+    Failed {
+        retry_at_ms: i64,
+        error: &'a str,
+    },
+    /// Nothing was attempted: queued again without counting an attempt.
+    Released {
+        retry_at_ms: i64,
+    },
+    Expired {
+        reason: &'a str,
+    },
+}
+
+/// Still `sending` under the owner `?2..?4`; when those are NULL, still
+/// `sending` with owner columns that name nobody.
+pub(super) const HELD: &str = "state='sending' AND CASE WHEN ?2 IS NULL
+  THEN owner_pid IS NULL OR owner_start_ticks IS NULL OR owner_boot_id IS NULL
+  ELSE owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4 END";
+
+/// Assignments every settlement makes. The attempt counts only for what was
+/// `sending`, not for memberships that queued up behind it.
+pub(super) const SETTLED: &str = "state=?5, attempt_count=attempt_count+?6*(state='sending'),
+  delivered_ms=COALESCE(?8, delivered_ms),
+  last_error=CASE WHEN ?5='delivered' THEN NULL ELSE COALESCE(?9, last_error) END,
+  owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL";
+
+impl Settlement<'_> {
+    /// Run `update`, built from [`SETTLED`] and [`HELD`], binding `?1` to
+    /// `id` and `?7` to the next attempt. Returns the rows changed.
+    pub(super) fn apply(
+        self,
+        conn: &Connection,
+        update: &str,
+        id: i64,
+        owner: Option<&Liveness>,
+    ) -> rusqlite::Result<usize> {
+        let (state, attempts, next_attempt_ms, delivered_ms, last_error) = match self {
+            Settlement::Delivered { at_ms } => {
+                (DeliveryState::Delivered, 1, None, Some(at_ms), None)
+            }
+            Settlement::Failed { retry_at_ms, error } => (
+                DeliveryState::Queued,
+                1,
+                Some(retry_at_ms),
+                None,
+                Some(error),
+            ),
+            Settlement::Released { retry_at_ms } => {
+                (DeliveryState::Queued, 0, Some(retry_at_ms), None, None)
+            }
+            Settlement::Expired { reason } => (DeliveryState::Expired, 0, None, None, Some(reason)),
+        };
+        let owner = owner.map(owner_columns);
+        conn.execute(
+            update,
+            params![
+                id,
+                owner.map(|(pid, ..)| pid),
+                owner.map(|(_, start_ticks, _)| start_ticks),
+                owner.map(|(.., boot_id)| boot_id),
+                state,
+                attempts,
+                next_attempt_ms,
+                delivered_ms,
+                last_error,
+            ],
+        )
     }
 }
 
@@ -84,17 +184,17 @@ VALUES (?1,?2,?3,?4,'queued',0,?5,?5)"#,
 
     /// Insert an event already claimed (`sending`) by `owner`, who attempts
     /// it right away. If the owner dies first, reconciliation requeues it.
-    pub fn insert_claimed_delivery(
+    pub fn insert_claimed_delivery<'a>(
         &self,
         run_id: &str,
         job_id: &str,
         event: &str,
         reporter: &str,
         now: i64,
-        owner: &Liveness,
-    ) -> Result<DeliveryRow, StateError> {
+        owner: &'a Liveness,
+    ) -> Result<Claim<'a, DeliveryRow>, StateError> {
         let (pid, start_ticks, boot_id) = owner_columns(owner);
-        Ok(self.conn.query_row(
+        let row = self.conn.query_row(
             r#"INSERT INTO deliveries
 (run_id, job_id, event, reporter, state, attempt_count, created_ms,
  owner_pid, owner_start_ticks, owner_boot_id)
@@ -111,74 +211,87 @@ RETURNING *"#,
                 boot_id
             ],
             DeliveryRow::from_row,
-        )?)
+        )?;
+        Ok(Claim { row, owner })
     }
 
-    /// Queued immediate rows whose next attempt is due, most overdue first.
-    pub fn due_deliveries(
-        &self,
-        now: i64,
-        limit: Option<usize>,
-    ) -> Result<Vec<DeliveryRow>, StateError> {
+    /// Ids of the queued immediate rows whose next attempt is due, most
+    /// overdue first. Claiming one returns its row.
+    pub fn due_deliveries(&self, now: i64, limit: Option<usize>) -> Result<Vec<i64>, StateError> {
         let mut stmt = self.conn.prepare(
-            r#"SELECT * FROM deliveries
+            r#"SELECT id FROM deliveries
 WHERE state='queued' AND next_attempt_ms <= ?1 AND digest_cohort_id IS NULL
 ORDER BY next_attempt_ms ASC, id ASC LIMIT ?2"#,
         )?;
         let rows = stmt
-            .query_map(params![now, sql_limit(limit)], DeliveryRow::from_row)?
+            .query_map(params![now, sql_limit(limit)], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    /// Atomically claim a queued row for a synchronous attempt.
-    pub fn claim_delivery(&self, id: i64, owner: &Liveness) -> Result<bool, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
-        let n = self.conn.execute(
-            "UPDATE deliveries SET state='sending', owner_pid=?2, owner_start_ticks=?3, owner_boot_id=?4 WHERE id=?1 AND state='queued'",
-            params![id, pid, start_ticks, boot_id],
-        )?;
-        Ok(n == 1)
-    }
-
-    pub fn delivery_delivered(&self, id: i64, now: i64) -> Result<(), StateError> {
-        self.conn.execute(
-            "UPDATE deliveries SET state='delivered', delivered_ms=?2, attempt_count=attempt_count+1, last_error=NULL WHERE id=?1",
-            params![id, now],
-        )?;
-        Ok(())
-    }
-
-    /// Back to `queued` after a failed attempt.
-    pub fn delivery_queued(
+    /// Atomically claim a due queued row for a synchronous attempt. `None`
+    /// when someone else got there first or it is not due.
+    pub fn claim_delivery<'a>(
         &self,
         id: i64,
-        next_attempt_ms: i64,
-        error: &str,
-    ) -> Result<(), StateError> {
-        self.conn.execute(
-            "UPDATE deliveries SET state='queued', attempt_count=attempt_count+1, next_attempt_ms=?2, last_error=?3 WHERE id=?1",
-            params![id, next_attempt_ms, error],
-        )?;
-        Ok(())
+        owner: &'a Liveness,
+        now: i64,
+    ) -> Result<Option<Claim<'a, DeliveryRow>>, StateError> {
+        let (pid, start_ticks, boot_id) = owner_columns(owner);
+        // `query_one` steps to the end, so a failed commit is an error here
+        // and not a claim that was never stored.
+        let row = self
+            .conn
+            .prepare(
+                r#"UPDATE deliveries
+SET state='sending', owner_pid=?2, owner_start_ticks=?3, owner_boot_id=?4
+WHERE id=?1 AND digest_cohort_id IS NULL AND state='queued' AND next_attempt_ms <= ?5
+RETURNING *"#,
+            )?
+            .query_one(
+                params![id, pid, start_ticks, boot_id, now],
+                DeliveryRow::from_row,
+            )
+            .optional()?;
+        Ok(row.map(|row| Claim { row, owner }))
     }
 
-    /// Re-queue without counting an attempt (overall budget ran out before
-    /// this row was tried, or an orphan was reclaimed).
-    pub fn delivery_requeue(&self, id: i64, next_attempt_ms: i64) -> Result<(), StateError> {
-        self.conn.execute(
-            "UPDATE deliveries SET state='queued', next_attempt_ms=?2 WHERE id=?1",
-            params![id, next_attempt_ms],
-        )?;
-        Ok(())
+    /// Returns whether it applied: `false` means `claim` no longer holds the
+    /// row and nothing changed.
+    pub fn settle_delivery(
+        &self,
+        claim: &Claim<'_, DeliveryRow>,
+        settlement: Settlement<'_>,
+    ) -> Result<bool, StateError> {
+        self.settle_row(claim.id, Some(claim.owner), settlement)
     }
 
-    pub fn delivery_expired(&self, id: i64, error: &str) -> Result<(), StateError> {
-        self.conn.execute(
-            "UPDATE deliveries SET state='expired', last_error=?2 WHERE id=?1",
-            params![id, error],
-        )?;
-        Ok(())
+    /// Release a listed `sending` row whose owner is dead or incomplete.
+    /// `false`, changing nothing, when the owner lives or the row has moved
+    /// on since it was listed.
+    pub fn requeue_orphaned_delivery(
+        &self,
+        listed: &DeliveryRow,
+        now: i64,
+    ) -> Result<bool, StateError> {
+        let owner = listed.owner.as_ref();
+        if owner.is_some_and(Liveness::is_alive) {
+            return Ok(false);
+        }
+        self.settle_row(listed.id, owner, Settlement::Released { retry_at_ms: now })
+    }
+
+    fn settle_row(
+        &self,
+        id: i64,
+        owner: Option<&Liveness>,
+        settlement: Settlement<'_>,
+    ) -> Result<bool, StateError> {
+        let update = format!(
+            r#"UPDATE deliveries SET {SETTLED}, next_attempt_ms=COALESCE(?7, next_attempt_ms)
+WHERE id=?1 AND digest_cohort_id IS NULL AND {HELD}"#
+        );
+        Ok(settlement.apply(&self.conn, &update, id, owner)? == 1)
     }
 
     /// Every delivery row of a run, digest memberships included.
