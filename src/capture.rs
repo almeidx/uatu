@@ -217,6 +217,7 @@ pub fn spawn_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::FromRawFd;
     use std::sync::mpsc;
 
     fn run_capture(
@@ -273,6 +274,45 @@ mod tests {
         assert_eq!(meta.bytes_omitted, 0);
     }
 
+    /// The file must hold `before`, a marker if `omitted` is not 0, and `after`.
+    #[track_caller]
+    fn check_capped(
+        (head, tail): (u64, u64),
+        chunks: &[&str],
+        before: &str,
+        omitted: u64,
+        after: &str,
+    ) {
+        let input = chunks.iter().map(|c| c.as_bytes().to_vec()).collect();
+        let (meta, path, _d) = run_capture(capped(head, tail), input, Redactor::empty());
+        let marker = match omitted {
+            0 => String::new(),
+            n => format!("\n--- uatu: {n} bytes omitted (capped capture) ---\n"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{before}{marker}{after}")
+        );
+        assert_eq!(meta.bytes_stored, (before.len() + after.len()) as u64);
+        assert_eq!(meta.bytes_omitted, omitted);
+        assert_eq!(meta.path.as_deref(), path.to_str());
+        assert_eq!(meta.reason, None);
+    }
+
+    #[test]
+    fn capped_boundaries() {
+        check_capped((4, 4), &[], "", 0, "");
+        check_capped((4, 4), &["abc\n"], "abc\n", 0, "");
+        check_capped((4, 4), &["abc\n", "def\n"], "abc\n", 0, "def\n");
+        check_capped((4, 4), &["abc\n", "def\n", "g"], "abc\n", 1, "ef\ng");
+        // One line spans the head, the omitted bytes and the whole ring.
+        check_capped((3, 4), &["abcdefghi\n"], "abc", 3, "ghi\n");
+        check_capped((3, 4), &["a\n", "bcd"], "a\nb", 0, "cd");
+        check_capped((0, 4), &["abc\n", "de"], "", 2, "c\nde");
+        check_capped((4, 0), &["abc\n", "de"], "abc\n", 2, "");
+        check_capped((0, 0), &["abc\n", "de"], "", 6, "");
+    }
+
     #[test]
     fn redaction_applied_before_disk() {
         let red = Redactor::new(&["token123".into()], &[], &[]).unwrap();
@@ -303,6 +343,54 @@ mod tests {
         let meta = task.join().unwrap();
         assert!(meta.reason.as_deref().unwrap().contains("cannot open"));
         assert_eq!(meta.bytes_stored, 0);
+        assert_eq!(meta.bytes_omitted, 6);
+        assert_eq!(meta.path, None);
+    }
+
+    #[test]
+    fn a_failed_write_at_any_point_ends_storage_and_keeps_the_counts() {
+        const MARKER: &str = "\n--- uatu: 6 bytes omitted (capped capture) ---\n";
+        // The last chunk still fits after an earlier, longer one did not.
+        let chunks = ["abcde", "fghij", "klmno", "pqr"];
+        let total = 18;
+        let cases = [
+            (Keep::Full, "abcdefghijklmnopqr".to_string()),
+            (capped(4, 8), format!("abcd{MARKER}klmnopqr")),
+        ];
+        for (keep, whole) in cases {
+            for room in 0..=whole.len() {
+                // A memfd sealed against growth refuses any write past `room`.
+                let fd =
+                    unsafe { libc::memfd_create(c"capture".as_ptr(), libc::MFD_ALLOW_SEALING) };
+                assert!(fd >= 0);
+                let disk = unsafe { File::from_raw_fd(fd) };
+                let path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+                let mut sink = Sink::open(keep, path.clone());
+                disk.set_len(room as u64).unwrap();
+                let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+                assert_eq!(sealed, 0);
+
+                for chunk in chunks {
+                    sink.accept(chunk.as_bytes());
+                }
+                let meta = sink.finalize();
+
+                let content = std::fs::read_to_string(&path).unwrap();
+                let written = content.trim_end_matches('\0');
+                assert!(whole.starts_with(written), "room {room}: {written:?}");
+                let stored = written.replace(MARKER, "").len() as u64;
+                assert_eq!(meta.bytes_stored, stored, "room {room}");
+                assert_eq!(meta.bytes_omitted, total - stored, "room {room}");
+                assert_eq!(meta.path.as_deref(), path.to_str(), "room {room}");
+                match meta.reason {
+                    None => assert_eq!(written, whole, "room {room}"),
+                    Some(reason) => {
+                        assert!(room < whole.len(), "room {room}: {reason}");
+                        assert!(reason.starts_with("capture write error: "), "{reason}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
