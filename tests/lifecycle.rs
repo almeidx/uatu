@@ -88,6 +88,102 @@ fn timeout_signals_whole_process_group() {
     );
 }
 
+/// Run `cmd` launched with SIGCHLD set to `action`, which survives exec. A
+/// wrapper that cannot see its child exit never returns, so the wait is bounded.
+fn output_with_sigchld(
+    mut cmd: std::process::Command,
+    action: libc::sighandler_t,
+) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::signal(libc::SIGCHLD, action);
+            Ok(())
+        });
+    }
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let exited = common::wait_until(Duration::from_secs(8), || {
+        child.try_wait().unwrap().is_some()
+    });
+    if !exited {
+        child.kill().unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(exited, "{cmd:?} did not return: {out:?}");
+    out
+}
+
+#[test]
+fn ignored_sigchld_preserves_exit_codes() {
+    for passthrough in [false, true] {
+        let env = TestEnv::new();
+        if passthrough {
+            // A state dir that is a file: state cannot be prepared.
+            std::fs::write(env.state_dir(), "x").unwrap();
+        }
+        for (args, expect) in [
+            (&["--", "true"][..], 0),
+            (&["--", "sh", "-c", "exit 7"], 7),
+            (&["--shell", "--", "exit 7"], 7),
+            (&["--", "sh", "-c", "kill -KILL $$"], 137),
+            (&["--timeout", "1m", "--", "sh", "-c", "exit 7"], 7),
+            // Returns within the bound only if the end of the child is seen:
+            // the default grace before KILL is 30s.
+            (&["--timeout", "200ms", "--", "sleep", "60"], 124),
+            (&["--", "/nonexistent/command"], 127),
+            // An overridden PATH makes std fork, and then reap the failed
+            // child itself.
+            (&["--env", "PATH=/nonexistent", "--", "command"], 127),
+        ] {
+            let args = [&["run"], args].concat();
+            let out = output_with_sigchld(env.cmd(&args), libc::SIG_IGN);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(expect), "{args:?}: {err}");
+            assert_eq!(err.contains("running passthrough"), passthrough, "{err}");
+            assert!(!err.contains("waitpid failed"), "{args:?}: {err}");
+        }
+    }
+}
+
+#[test]
+fn child_inherits_sigchld_action_of_the_launcher() {
+    const PRINT: &str = "grep SigIgn /proc/self/status";
+    let bare = |program: &str, args: &[&str]| {
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        cmd
+    };
+    let sigchld_ignored = |cmd, action| {
+        let out = output_with_sigchld(cmd, action);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mask = text.strip_prefix("SigIgn:").expect("SigIgn line").trim();
+        u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGCHLD - 1)) != 0
+    };
+    let direct: Vec<&str> = PRINT.split(' ').collect();
+    let env = TestEnv::new();
+    let no_state = TestEnv::new();
+    std::fs::write(no_state.state_dir(), "x").unwrap();
+
+    for (action, expect) in [(libc::SIG_IGN, true), (libc::SIG_DFL, false)] {
+        // bash, because dash resets SIGCHLD for its own children.
+        for cmd in [bare(direct[0], &direct[1..]), bare("bash", &["-c", PRINT])] {
+            assert_eq!(sigchld_ignored(cmd, action), expect, "bare command");
+        }
+        for env in [&env, &no_state] {
+            let run_direct = [&["run", "--"], &direct[..]].concat();
+            for args in [&run_direct[..], &["run", "--shell", "--", PRINT]] {
+                let mut cmd = env.cmd(args);
+                cmd.env("SHELL", "bash");
+                assert_eq!(sigchld_ignored(cmd, action), expect, "{args:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn interruption_forwards_term_records_and_enqueues_only() {
     let server = FakeDiscord::start(vec![]);
