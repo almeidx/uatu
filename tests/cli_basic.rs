@@ -198,12 +198,10 @@ fn run_with_slow_reader(env: &TestEnv, cmd: &mut Command, pause: &str) -> (Optio
     )
 }
 
-/// A config with two warnings, the first one longer than a pipe.
+/// A config with two warnings, the first one longer than the smallest pipe. Not
+/// by much: each page that the reader has to take is a chance to stall.
 fn long_and_short_typo() -> String {
-    format!(
-        "[global]\n{} = true\ntypo_key = true\n",
-        "k".repeat(100_000)
-    )
+    format!("[global]\n{} = true\ntypo_key = true\n", "k".repeat(6_000))
 }
 
 /// Stderrs that refuse every write: a full disk (ENOSPC), a pipe whose reader
@@ -356,8 +354,7 @@ fn a_slow_reader_gets_every_byte_of_the_warnings() {
     let expected = run_with_stderr_file(&env, &mut job());
     assert_eq!(expected.0, Some(7));
     assert_eq!(expected.1.lines().count(), 3);
-    // Not assert_eq: a failure would print 200 kB.
-    assert!(run_with_slow_reader(&env, &mut job(), "0.2") == expected);
+    assert_eq!(run_with_slow_reader(&env, &mut job(), "0.2"), expected);
 }
 
 #[test]
