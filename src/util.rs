@@ -23,8 +23,10 @@ pub fn error(msg: impl std::fmt::Display) {
 
 /// Write one line to stderr, or lose it: `eprintln!` panics when stderr is a
 /// full disk or a pipe without a reader, which would replace the exit code.
+/// A single write, so that a nearly full pipe does not take only the start of
+/// the line and glue the job's next output to it.
 pub fn stderr_line(line: impl std::fmt::Display) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /// Declares a fieldless enum whose variants each have one canonical name
