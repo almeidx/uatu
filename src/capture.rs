@@ -27,8 +27,13 @@ use crate::redact::{LINE_BUF_CAP, LineAssembler, Redactor};
 
 #[derive(Clone, Copy)]
 pub enum Keep {
+    /// Everything. The file is not synced: a power loss right after the run can
+    /// still cost its output.
     Full,
-    Capped { head_bytes: u64, tail_bytes: u64 },
+    Capped {
+        head_bytes: u64,
+        tail_bytes: u64,
+    },
 }
 
 struct Ring {
@@ -224,8 +229,12 @@ impl Sink {
             }
         }
         let reason = match self.phase {
-            Phase::Storing { file, .. } => {
-                let _ = file.sync_data();
+            Phase::Storing { file, region } => {
+                // cron waits for the sync, so the file must be small. The
+                // kernel writes any other file back on its own.
+                if !matches!(region, Region::Everything) {
+                    let _ = file.sync_data();
+                }
                 None
             }
             Phase::Degraded { reason } => Some(reason),
