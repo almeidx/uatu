@@ -3,7 +3,7 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use super::{DELIVERY_RETRY_MAX_AGE_MS, Db, RunStatus, StateError};
+use super::{DELIVERY_RETRY_MAX_AGE_MS, Db, RunEnd, RunStatus, StateError};
 use crate::liveness::Liveness;
 
 #[derive(Clone, Debug, Default)]
@@ -200,13 +200,8 @@ pub struct RunStart<'a> {
 
 /// What `run` knows once the child is gone (or never started).
 pub struct RunOutcome<'a> {
-    pub status: RunStatus,
+    pub end: RunEnd<'a>,
     pub end_ms: i64,
-    pub exit_code: Option<i64>,
-    pub signal_no: Option<i64>,
-    pub timeout_fired: bool,
-    pub interrupted_by: Option<&'a str>,
-    pub start_error: Option<&'a str>,
     pub detached_children: bool,
     pub stdout: &'a CaptureMeta,
     pub stderr: &'a CaptureMeta,
@@ -296,13 +291,13 @@ stderr_path=?15, stderr_bytes_total=?16, stderr_bytes_stored=?17, stderr_bytes_o
 WHERE run_id=?1"#,
             params![
                 run_id,
-                o.status,
+                o.end.status(),
                 o.end_ms,
-                o.exit_code,
-                o.signal_no,
-                o.timeout_fired,
-                o.interrupted_by,
-                o.start_error,
+                o.end.exit_code(),
+                o.end.signal_no(),
+                matches!(o.end, RunEnd::TimedOut { .. }),
+                o.end.interrupted_by(),
+                o.end.start_error(),
                 o.detached_children,
                 o.stdout.path,
                 o.stdout.bytes_total as i64,

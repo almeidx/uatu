@@ -149,13 +149,11 @@ mod tests {
         db.finish_run(
             run_id,
             &RunOutcome {
-                status: RunStatus::Success,
+                end: crate::db::RunEnd::Exited {
+                    code: 0,
+                    interrupted_by: None,
+                },
                 end_ms: start_ms + 1_000,
-                exit_code: Some(0),
-                signal_no: None,
-                timeout_fired: false,
-                interrupted_by: None,
-                start_error: None,
                 detached_children: false,
                 stdout: &stdout,
                 stderr: &CaptureMeta::default(),
