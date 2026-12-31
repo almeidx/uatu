@@ -321,24 +321,15 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         warn(&note);
         capture = CapturePlan::Disabled(note);
     }
-    let streams = pumps.map(|(out, err)| {
+    let pipes = child.stdout.take().zip(child.stderr.take());
+    let streams = pumps.zip(pipes).map(|((out, err), (stdout, stderr))| {
         let start = |pump, pipe: OwnedFd, wanted: bool, file: &str| {
             let keep = capture.keep().filter(|_| wanted);
             start_stream(pump, pipe, keep.map(|k| (k, run_dir.join(file))), &redactor)
         };
         (
-            start(
-                out,
-                child.stdout.take().expect("stdout piped").into(),
-                eff.capture_stdout,
-                "stdout.log",
-            ),
-            start(
-                err,
-                child.stderr.take().expect("stderr piped").into(),
-                eff.capture_stderr,
-                "stderr.log",
-            ),
+            start(out, stdout.into(), eff.capture_stdout, "stdout.log"),
+            start(err, stderr.into(), eff.capture_stderr, "stderr.log"),
         )
     });
 
@@ -663,46 +654,49 @@ struct PumpInput {
     raw_total: Arc<AtomicU64>,
 }
 
+/// A pump worker that waits for its pipe. Starting it consumes the
+/// reservation; dropping the reservation ends the worker.
 struct ReservedPump {
-    input: Option<mpsc::Sender<PumpInput>>,
-    handle: Option<PumpHandle>,
+    input: mpsc::Sender<PumpInput>,
+    worker: PumpHandle,
 }
 
 impl ReservedPump {
     fn new(name: &'static str, dest_fd: i32, stop: &Arc<AtomicBool>) -> std::io::Result<Self> {
         let (input, rx) = mpsc::channel::<PumpInput>();
         let stop = Arc::clone(stop);
-        let handle = crate::worker::spawn(name, move || match rx.recv() {
+        let worker = crate::worker::spawn(name, move || match rx.recv() {
             Ok(input) => pump(input.pipe, dest_fd, input.capture_tx, input.raw_total, stop),
             Err(_) => true,
         })?;
-        Ok(Self {
-            input: Some(input),
-            handle: Some(handle),
-        })
+        Ok(Self { input, worker })
     }
 
-    fn start(mut self, input: PumpInput) -> PumpHandle {
+    fn start(self, input: PumpInput) -> PumpHandle {
         // A reserved worker only waits for this channel and cannot exit before
         // receiving its input. Sending transfers descriptor ownership to it.
-        let _ = self.input.take().expect("reserved sender").send(input);
-        self.handle.take().expect("reserved worker")
+        let _ = self.input.send(input);
+        self.worker
     }
-}
 
-impl Drop for ReservedPump {
-    fn drop(&mut self) {
-        self.input.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    /// End the worker and wait until it is gone.
+    fn release(self) {
+        drop(self.input);
+        let _ = self.worker.join();
     }
 }
 
 fn reserve_pumps(stop: &Arc<AtomicBool>) -> std::io::Result<(ReservedPump, ReservedPump)> {
     let stdout = ReservedPump::new("uatu-stdout", libc::STDOUT_FILENO, stop)?;
-    let stderr = ReservedPump::new("uatu-stderr", libc::STDERR_FILENO, stop)?;
-    Ok((stdout, stderr))
+    match ReservedPump::new("uatu-stderr", libc::STDERR_FILENO, stop) {
+        Ok(stderr) => Ok((stdout, stderr)),
+        Err(e) => {
+            // The job starts next, probably at a thread limit: give this
+            // worker's slot back first.
+            stdout.release();
+            Err(e)
+        }
+    }
 }
 
 struct StreamCapture {
@@ -1265,6 +1259,18 @@ mod tests {
             let (_dir, _db, run) = run_failure(failure, "interrupt");
             assert_eq!(run.interrupted_by.as_deref(), Some("SIGTERM"));
         }
+    }
+
+    #[test]
+    fn failed_second_reservation_ends_the_first_worker() {
+        crate::worker::FAIL_NAME.with(|name| name.set(Some("uatu-stderr")));
+        // Repeated because a worker that nobody joins may still end in time.
+        for _ in 0..50 {
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(reserve_pumps(&stop).is_err());
+            assert_eq!(Arc::strong_count(&stop), 1, "worker still running");
+        }
+        crate::worker::FAIL_NAME.with(|name| name.set(None));
     }
 
     #[test]
