@@ -1411,7 +1411,7 @@ mod tests {
         let dir = PathBuf::from(std::env::var_os("UATU_TEST_DIR").unwrap());
         let mode = std::env::var("UATU_TEST_MODE").unwrap();
         let tail = match mode.as_str() {
-            "timeout" | "interrupt" => "while :; do sleep 1; done",
+            "timeout" | "interrupt" | "long-run-interrupt" => "while :; do sleep 1; done",
             "long-run" => "sleep 0.3; exit 37",
             _ => "exit 37",
         };
@@ -1432,7 +1432,9 @@ mod tests {
             )],
             timeout: (mode == "timeout").then_some(Duration::from_millis(150)),
             kill_grace: Some(Duration::from_millis(300)),
-            expected_duration: (mode == "long-run").then_some(Duration::from_millis(20)),
+            expected_duration: mode
+                .starts_with("long-run")
+                .then_some(Duration::from_millis(20)),
             cmd: vec!["/bin/sh".into(), "-c".into(), script.into()],
         });
         std::process::exit(code);
@@ -1444,7 +1446,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.toml"),
-            if mode == "long-run" {
+            if mode.starts_with("long-run") {
                 "[global]\nmin_free_bytes = \"0 B\"\n[notify]\nevents = [\"failure\", \"long_run\"]\nreporters = [\"discord.d\"]\n[reporters.discord.d]\nwebhook_url = \"http://127.0.0.1:1/unreachable\"\n"
             } else {
                 "[global]\nmin_free_bytes = \"0 B\"\n"
@@ -1468,11 +1470,19 @@ mod tests {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut interrupted = false;
+        let ready_to_interrupt = || {
+            let alert_fired = || {
+                std::fs::read_to_string(dir.path().join("state/uatu.jsonl"))
+                    .is_ok_and(|log| log.contains("long_run_detected"))
+            };
+            dir.path().join("started").exists()
+                && (mode == "interrupt" || mode == "long-run-interrupt" && alert_fired())
+        };
         loop {
             if child.try_wait().unwrap().is_some() {
                 break;
             }
-            if mode == "interrupt" && !interrupted && dir.path().join("started").exists() {
+            if !interrupted && ready_to_interrupt() {
                 assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
                 interrupted = true;
             }
@@ -1967,17 +1977,21 @@ mod tests {
 
     #[test]
     fn failed_long_run_worker_queues_every_event_after_child_exit() {
-        let (_dir, db, run) = run_failure("long-run", "long-run");
-        assert!(run.long_run_fired);
-        let deliveries = db.deliveries_for_run(&run.run_id).unwrap();
-        let events: Vec<_> = deliveries.iter().map(|d| d.event.as_str()).collect();
-        assert_eq!(events, ["failure", "long_run"]);
-        for delivery in &deliveries {
-            assert_eq!(delivery.state, DeliveryState::Queued);
-            assert_eq!(
-                delivery.attempt_count, 0,
-                "failed worker must not trigger synchronous network work"
-            );
+        for (mode, interrupted_by) in [("long-run", None), ("long-run-interrupt", Some("SIGTERM"))]
+        {
+            let (_dir, db, run) = run_failure("long-run", mode);
+            assert!(run.long_run_fired);
+            assert_eq!(run.interrupted_by.as_deref(), interrupted_by);
+            let deliveries = db.deliveries_for_run(&run.run_id).unwrap();
+            let events: Vec<_> = deliveries.iter().map(|d| d.event.as_str()).collect();
+            assert_eq!(events, ["failure", "long_run"], "{mode}");
+            for delivery in &deliveries {
+                assert_eq!(delivery.state, DeliveryState::Queued);
+                assert_eq!(
+                    delivery.attempt_count, 0,
+                    "failed worker must not trigger synchronous network work"
+                );
+            }
         }
     }
 }

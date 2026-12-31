@@ -641,9 +641,11 @@ fn long_run_alert_fires_once_mid_run() {
     );
     // Delivered mid-run, not after: the run took 1s, the alert came at ~300ms.
     let db = env.db();
-    let row = &db
+    let deliveries = db
         .deliveries_for_run(run["run_id"].as_str().unwrap())
-        .unwrap()[0];
+        .unwrap();
+    assert_eq!(deliveries.len(), 1, "not queued again after the child");
+    let row = &deliveries[0];
     assert_eq!(row.event, "long_run");
     assert_eq!(row.state, uatu::db::DeliveryState::Delivered);
     let delivered = row.delivered_ms.unwrap();
@@ -664,6 +666,26 @@ fn long_run_alert_does_not_fire_before_the_expected_duration() {
     assert_eq!(run["long_run_fired"], false);
     let run_id = run["run_id"].as_str().unwrap();
     assert!(env.db().deliveries_for_run(run_id).unwrap().is_empty());
+}
+
+#[test]
+fn timeout_wins_over_a_long_run_alert_due_at_the_same_time() {
+    let env = TestEnv::new();
+    // Both are due by the first poll, 50ms after the start.
+    let (code, _, _) = env.run_code(&[
+        "run",
+        "--timeout",
+        "1ms",
+        "--expected-duration",
+        "1ms",
+        "--",
+        "sleep",
+        "10",
+    ]);
+    assert_eq!(code, 124);
+    let run = env.latest_run();
+    assert_eq!(run["status"], "timeout");
+    assert_eq!(run["long_run_fired"], false);
 }
 
 #[test]
