@@ -142,10 +142,10 @@ end up in cron mail and in the log.
 
 When the file cannot be read or parsed, `uatu run` warns and runs the job
 without alerts. `uatu flush` and `uatu prune` do nothing and fail until it is
-repaired. The same goes for a default location that uatu cannot look into and
-for a dangling symlink there, unless the other location has a usable file. If
-you want no config in that case, pass `--config /dev/null` or create an empty
-config file.
+repaired. The same goes for a default location that uatu cannot look into, or
+where `uatu.toml` or its directory `uatu` is a dangling symlink, unless the
+other location has a usable file. If you want no config in that case, pass
+`--config /dev/null`.
 
 ```toml
 [notify]

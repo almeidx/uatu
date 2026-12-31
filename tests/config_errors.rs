@@ -533,9 +533,17 @@ fn a_config_can_come_from_a_slow_pipe() {
 #[test]
 fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
     let env = env_with_queued_alert();
-    let path = env.dir.path().join("fifo");
-    fifo(&path);
-    let check = |args: &[&str], job: &[&str]| {
+    // First nobody writes, then someone does but never closes.
+    let check = |writes: bool, args: &[&str], job: &[&str]| {
+        let path = env.dir.path().join(format!("fifo-{writes}-{}", args[0]));
+        fifo(&path);
+        let _writer = writes.then(|| {
+            // Opened for reading too, because opening must not wait here.
+            let mut open = std::fs::File::options();
+            let mut writer = open.read(true).write(true).open(&path).unwrap();
+            std::io::Write::write_all(&mut writer, b"[log]\n").unwrap();
+            writer
+        });
         let mut cmd = env.cmd(args);
         cmd.arg("--config").arg(&path).args(job);
         let out = output_soon(cmd);
@@ -543,24 +551,18 @@ fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
         assert!(err.contains("the pipe did not end within 5s"), "{err}");
         (out.status.code(), text(out.stdout))
     };
-    // First nobody writes, then someone does but never closes.
-    for writes in [false, true] {
-        let writer = writes.then(|| {
-            // Opened for reading too, because opening must not wait here.
-            let mut open = std::fs::File::options();
-            let mut writer = open.read(true).write(true).open(&path).unwrap();
-            std::io::Write::write_all(&mut writer, b"[log]\n").unwrap();
-            writer
-        });
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
+    std::thread::scope(|scope| {
+        for writes in [false, true] {
+            scope.spawn(move || {
                 let job = ["--", "sh", "-c", "echo out; exit 7"];
-                assert_eq!(check(&["run"], &job), (Some(7), "out\n".to_string()));
+                let ran = (Some(7), "out\n".to_string());
+                assert_eq!(check(writes, &["run"], &job), ran);
             });
-            scope.spawn(|| assert_eq!(check(&["flush"], &[]), (Some(1), String::new())));
-        });
-        drop(writer);
-    }
+            scope.spawn(move || {
+                assert_eq!(check(writes, &["flush"], &[]), (Some(1), String::new()));
+            });
+        }
+    });
     let queued: i64 = env
         .sql()
         .query_row(
@@ -573,18 +575,71 @@ fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
 }
 
 #[test]
+fn the_job_does_not_read_the_rest_of_a_refused_config() {
+    let env = TestEnv::new();
+    let on_stdin = |write: &str| {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("({write}) | \"$UATU\" run --data-dir \"$STATE\" --config /dev/stdin -- cat"),
+        ])
+        .env("UATU", common::uatu_bin())
+        .env("STATE", env.state_dir());
+        let out = output_soon(cmd);
+        (text(out.stdout), text(out.stderr))
+    };
+    for (write, reason) in [
+        ("echo '[log]'; sleep 6; echo '# rest'", "did not end within"),
+        (
+            "head -c 3000000 /dev/zero | tr '\\0' '#'; echo rest",
+            "more than 1MiB",
+        ),
+    ] {
+        let (job_read, err) = on_stdin(write);
+        assert!(err.contains(reason), "{err}");
+        assert_eq!(job_read.len(), 0, "{reason}");
+    }
+}
+
+#[test]
+fn the_job_keeps_its_stdin_when_another_pipe_is_refused() {
+    let env = TestEnv::new();
+    let pipe = env.dir.path().join("fifo");
+    fifo(&pipe);
+    let mut open = std::fs::File::options();
+    let mut writer = open.read(true).write(true).open(&pipe).unwrap();
+    // Not UTF-8, so it is refused at its end, without waiting for a limit.
+    std::io::Write::write_all(&mut writer, b"\xff").unwrap();
+    let closes = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(writer);
+    });
+    let mut cmd = env.cmd_raw(&["run"]);
+    cmd.arg("--data-dir").arg(env.state_dir());
+    cmd.arg("--config").arg(&pipe).args(["--", "cat"]);
+    let (code, out, err) = env.run_input(cmd, "for the job");
+    closes.join().unwrap();
+    assert_eq!((code, out.as_str()), (0, "for the job"), "{err}");
+    assert!(err.contains("cannot read config"), "{err}");
+}
+
+#[test]
 fn a_path_does_not_break_the_message_about_it() {
     let env = TestEnv::new();
     env.run_ok(&["run", "--", "true"]);
-    let path = env.dir.path().join("no\nfile");
-    directory(&path);
-    for args in [&["flush"][..], &["history"], &["config", "validate"]] {
-        let mut cmd = env.cmd(args);
-        let out = cmd.arg("--config").arg(&path).output().unwrap();
-        let err = text(out.stderr);
-        assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
-        assert!(err.contains("cannot read config"), "{args:?}: {err}");
-        assert!(err.contains(r"/no\nfile"), "{args:?}: {err}");
+    let not_a_file = env.dir.path().join("no\nfile");
+    directory(&not_a_file);
+    let dangling = env.dir.path().join("no\nlink");
+    symlink("nowhere", &dangling).unwrap();
+    for (path, shown) in [(not_a_file, r"/no\nfile"), (dangling, r"/no\nlink")] {
+        for args in [&["flush"][..], &["history"], &["config", "validate"]] {
+            let mut cmd = env.cmd(args);
+            let out = cmd.arg("--config").arg(&path).output().unwrap();
+            let err = text(out.stderr);
+            assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+            assert!(err.contains("cannot read config"), "{args:?}: {err}");
+            assert!(err.contains(shown), "{args:?}: {err}");
+        }
     }
 }
 

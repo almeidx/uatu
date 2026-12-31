@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -731,13 +731,33 @@ pub fn open_config(path: &Path) -> io::Result<File> {
 fn read_config(path: &Path) -> io::Result<String> {
     let file = open_without_waiting(path)?;
     if file.metadata()?.file_type().is_fifo() {
-        return read_pipe(file, PIPE_TIMEOUT);
+        let text = read_pipe(&file, PIPE_TIMEOUT);
+        if text.is_err() {
+            // A failure leaves the job with the stdin it was given.
+            let _ = keep_from_job(&file);
+        }
+        return text;
     }
     require_regular(file).and_then(io::read_to_string)
 }
 
+/// With `--config /dev/stdin`, the job inherits the pipe. After a complete read
+/// it finds an empty stdin. After a refusal it must not find the rest of the
+/// config there, so it gets `/dev/null`.
+fn keep_from_job(pipe: &File) -> io::Result<()> {
+    let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?).metadata()?;
+    let pipe = pipe.metadata()?;
+    if (stdin.dev(), stdin.ino()) == (pipe.dev(), pipe.ino()) {
+        let null = File::open("/dev/null")?;
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Read a pipe to its end, which must come within `timeout`.
-fn read_pipe(mut pipe: File, timeout: Duration) -> io::Result<String> {
+fn read_pipe(mut pipe: &File, timeout: Duration) -> io::Result<String> {
     let deadline = Instant::now() + timeout;
     let mut text = Vec::new();
     let mut chunk = [0; 8192];
@@ -769,8 +789,6 @@ fn read_pipe(mut pipe: File, timeout: Duration) -> io::Result<String> {
                 )));
             }
             Ok(n) => text.extend_from_slice(&chunk[..n]),
-            // Another reader was faster.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => return Err(e),
         }
     }
@@ -1617,6 +1635,10 @@ digest = "off"
         std::fs::create_dir(at("directory")).unwrap();
         std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
         std::os::unix::fs::symlink("directory", at("linked")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(at("fifo"))
+            .status();
+        assert!(made.unwrap().success());
         std::fs::write(at("file"), "").unwrap();
         std::fs::write(at("other file"), "").unwrap();
         let found = |names: &[&str]| search(names.iter().map(|name| at(name)));
@@ -1626,6 +1648,8 @@ digest = "off"
             (&["absent", "other file"], Ok("other file")),
             (&["directory", "file"], Ok("file")),
             (&["dangling", "file"], Ok("file")),
+            (&["fifo", "file"], Ok("file")),
+            (&["fifo"], Err(Some("fifo"))),
             (&["directory", "dangling"], Err(Some("directory"))),
             (&["absent", "dangling"], Err(Some("dangling"))),
             (&["dangling/uatu.toml"], Err(Some("dangling/uatu.toml"))),
@@ -1655,7 +1679,10 @@ digest = "off"
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        assert_eq!(read_pipe(reader, LONG).unwrap(), "[log]\ntrim = \"head\"\n");
+        assert_eq!(
+            read_pipe(&reader, LONG).unwrap(),
+            "[log]\ntrim = \"head\"\n"
+        );
         slow.join().unwrap();
 
         // The limit is for the whole text, not for each part of it.
@@ -1666,25 +1693,35 @@ digest = "off"
             }
         });
         assert_eq!(
-            error(read_pipe(reader, SHORT)),
+            error(read_pipe(&reader, SHORT)),
             "the pipe did not end within 50ms"
         );
+        drop(reader);
         trickle.join().unwrap();
 
         let (reader, mut writer) = pipe();
         let endless = std::thread::spawn(move || while writer.write_all(&[b'#'; 4096]).is_ok() {});
         assert_eq!(
-            error(read_pipe(reader, LONG)),
+            error(read_pipe(&reader, LONG)),
             "the pipe has more than 1MiB"
         );
+        drop(reader);
         endless.join().unwrap();
+
+        for (size, fits) in [(PIPE_MAX_BYTES, true), (PIPE_MAX_BYTES + 1, false)] {
+            let (reader, mut writer) = pipe();
+            let full = std::thread::spawn(move || drop(writer.write_all(&vec![b'#'; size])));
+            assert_eq!(read_pipe(&reader, LONG).is_ok(), fits, "{size}");
+            drop(reader);
+            full.join().unwrap();
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("fifo");
         let made = std::process::Command::new("mkfifo").arg(&fifo).status();
         assert!(made.unwrap().success());
         assert_eq!(
-            error(read_pipe(open_without_waiting(&fifo).unwrap(), SHORT)),
+            error(read_pipe(&open_without_waiting(&fifo).unwrap(), SHORT)),
             "the pipe did not end within 50ms"
         );
     }
