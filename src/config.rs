@@ -1553,6 +1553,7 @@ digest = "off"
         let at = |name: &str| dir.path().join(name);
         std::fs::create_dir(at("directory")).unwrap();
         std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        std::os::unix::fs::symlink("directory", at("linked")).unwrap();
         std::fs::write(at("file"), "").unwrap();
         std::fs::write(at("other file"), "").unwrap();
         let found = |names: &[&str]| search(names.iter().map(|name| at(name)));
@@ -1565,6 +1566,7 @@ digest = "off"
             (&["directory", "dangling"], Err(Some("directory"))),
             (&["absent", "dangling"], Err(Some("dangling"))),
             (&["dangling/uatu.toml"], Err(Some("dangling/uatu.toml"))),
+            (&["linked/uatu.toml"], Err(None)),
             (&["absent", "absent/uatu.toml", "file/uatu.toml"], Err(None)),
         ] {
             let expected = expected.map(at).map_err(|path| path.map(at));
