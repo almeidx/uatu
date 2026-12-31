@@ -351,15 +351,14 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         )
     });
 
-    let mut long_run_thread: Option<JoinHandle<()>> = None;
-    let mut long_run_deferred = false;
-    let end = supervise(&mut child, signals, &eff, || match run.fire_long_run() {
-        Ok(task) => long_run_thread = task,
-        Err(e) => {
-            warn(format_args!(
-                "cannot start long-run reporter: {e}; notifications will be queued after the child exits"
-            ));
-            long_run_deferred = true;
+    let mut long_run = LongRunAlert::NotFired {
+        due: eff.expected_duration.map(|d| Instant::now() + d),
+    };
+    let end = supervise(&mut child, signals, &eff, || {
+        if let LongRunAlert::NotFired { due: Some(due) } = long_run
+            && Instant::now() >= due
+        {
+            long_run = run.fire_long_run();
         }
     });
 
@@ -457,19 +456,21 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         } else {
             vec![Event::Failure]
         };
-        if long_run_deferred {
+        let mut dispatch = match end.interrupted_by() {
+            Some(_) => Dispatch::QueueOnly,
+            None => Dispatch::Send,
+        };
+        if matches!(long_run, LongRunAlert::Deferred) {
             events_to_send.push(Event::LongRun);
+            dispatch = Dispatch::QueueOnly;
         }
-        // Interrupted wrappers and unavailable reporter workers enqueue
-        // without sending.
-        let enqueue_only = end.interrupted_by().is_some() || long_run_deferred;
-        run.deliver_events(&events_to_send, enqueue_only, end_ms);
+        run.deliver_events(&events_to_send, dispatch, end_ms);
     }
 
     // Collect a completed long_run sender without waiting past the child path.
     // An unfinished sender remains owner-scoped and is requeued as an orphan
     // after this wrapper exits (at-least-once is fine).
-    if let Some(t) = long_run_thread
+    if let LongRunAlert::Sending(t) = long_run
         && t.is_finished()
     {
         let _ = t.join();
@@ -569,18 +570,17 @@ enum StopCause {
 
 /// Wait for the child. The configured timeout and an interruption of the
 /// wrapper itself both end the run by TERM-then-KILL of its
-/// process group. `on_long_run` fires once if the expected duration passes
-/// first.
+/// process group. `on_poll` runs on every poll that finds the child still
+/// running and leaves it alone.
 fn supervise(
     child: &mut Child,
     mut signals: Option<Signals>,
     eff: &Effective,
-    mut on_long_run: impl FnMut(),
+    mut on_poll: impl FnMut(),
 ) -> RunEnd<'static> {
     let pgid = child.id() as i32;
     let started = Instant::now();
     let timeout_at = eff.timeout.map(|t| started + t);
-    let mut long_run_at = eff.expected_duration.map(|d| started + d);
     let (cause, status) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (StopCause::ChildExited, status),
@@ -598,10 +598,7 @@ fn supervise(
             let status = term_then_kill(child, pgid, eff.kill_grace);
             break (StopCause::TimedOut, status);
         }
-        if long_run_at.is_some_and(|t| Instant::now() >= t) {
-            long_run_at = None;
-            on_long_run();
-        }
+        on_poll();
     };
     run_end(cause, status)
 }
@@ -1028,6 +1025,30 @@ enum Record {
     Unavailable,
 }
 
+/// The alert for a run that outlives its expected duration. It leaves
+/// `NotFired` at most once, through [`Observed::fire_long_run`].
+enum LongRunAlert {
+    /// `due` is `None` for a run without an expected duration.
+    NotFired { due: Option<Instant> },
+    /// Fired, with nobody to notify.
+    Silent,
+    /// Fired; this worker sends it while the child runs.
+    Sending(JoinHandle<()>),
+    /// Fired, but its worker could not start: the alert is queued together
+    /// with the events about the result.
+    Deferred,
+}
+
+/// What happens to the events about a run's result.
+#[derive(Clone, Copy, PartialEq)]
+enum Dispatch {
+    /// Attempt them now, within the post-child budget.
+    Send,
+    /// Leave them to a later `run` or `flush`: this wrapper is being
+    /// interrupted, or cannot start reporter workers.
+    QueueOnly,
+}
+
 /// One run that has a state directory to be recorded in: what its
 /// bookkeeping and reporting steps share.
 struct Observed<'a> {
@@ -1110,15 +1131,14 @@ impl Observed<'_> {
             stdout: &no_output,
             stderr: &no_output,
         });
-        self.deliver_events(&[Event::Failure], false, end_ms);
+        self.deliver_events(&[Event::Failure], Dispatch::Send, end_ms);
         end.wrapper_exit()
     }
 
-    /// Long-run alert: fires once, mid-run, off the supervisor
-    /// thread so kill semantics stay timing-independent. The run row is
-    /// marked whether or not anything is sent. The worker uses its own DB
-    /// connection. `Err` means the worker could not be started.
-    fn fire_long_run(&self) -> std::io::Result<Option<JoinHandle<()>>> {
+    /// Fire the long-run alert mid-run, off the supervisor thread so kill
+    /// semantics stay timing-independent. The run row is marked whether or
+    /// not anything is sent. The worker uses its own DB connection.
+    fn fire_long_run(&self) -> LongRunAlert {
         let State { paths, oplog, .. } = self.state;
         oplog.warn(
             "long_run_detected",
@@ -1126,15 +1146,15 @@ impl Observed<'_> {
             &[("run_id", serde_json::json!(self.run_id))],
         );
         if self.record != Record::Open {
-            return Ok(None);
+            return LongRunAlert::Silent;
         }
         let _ = self.state.db.set_long_run_fired(self.run_id);
         if !self.reporters_enabled {
-            return Ok(None);
+            return LongRunAlert::Silent;
         }
         let reporters = self.reporters_for(Event::LongRun);
         if reporters.is_empty() {
-            return Ok(None);
+            return LongRunAlert::Silent;
         }
         let db_path = paths.db.clone();
         let cfg = self.cfg.clone();
@@ -1142,7 +1162,7 @@ impl Observed<'_> {
         let job_id = self.job_id.to_string();
         let oplog = oplog.clone();
         let redactor = Arc::clone(self.redactor);
-        crate::worker::spawn("uatu-long-run", move || {
+        let worker = crate::worker::spawn("uatu-long-run", move || {
             let Ok(db) = Db::open(&db_path, None) else {
                 return;
             };
@@ -1167,17 +1187,25 @@ impl Observed<'_> {
                 .as_ref()
                 .map(|sender| DeliverCtx::new(&db, &cfg, &oplog, sender, &redactor));
             report::deliver_claimed(&db, ctx.as_ref(), &rows, None);
-        })
-        .map(Some)
+        });
+        match worker {
+            Ok(worker) => LongRunAlert::Sending(worker),
+            Err(e) => {
+                warn(format_args!(
+                    "cannot start long-run reporter: {e}; notifications will be queued after the child exits"
+                ));
+                LongRunAlert::Deferred
+            }
+        }
     }
 
     /// Queue and synchronously attempt this run's immediate events first,
     /// then queue its digest membership and opportunistically flush
     /// already-queued deliveries, all within the shared post-child budget.
-    /// With `enqueue_only`, nothing is sent. Reconcile and
+    /// With [`Dispatch::QueueOnly`], nothing is sent. Reconcile and
     /// retention stay in inspection/maintenance commands: both can scan
     /// unbounded local state and must not delay a completed cron job.
-    fn deliver_events(&self, events_to_send: &[Event], enqueue_only: bool, digest_event_ms: i64) {
+    fn deliver_events(&self, events_to_send: &[Event], dispatch: Dispatch, digest_event_ms: i64) {
         if !self.can_report_result() {
             return;
         }
@@ -1215,12 +1243,13 @@ impl Observed<'_> {
                 }
                 let inserted = db.with_deadline(Some(overall_deadline), || {
                     let (run_id, job_id, event) = (self.run_id, self.job_id, event.as_str());
-                    if enqueue_only {
-                        db.enqueue_delivery(run_id, job_id, event, &reporter, now)
-                            .map(|_| None)
-                    } else {
-                        db.insert_claimed_delivery(run_id, job_id, event, &reporter, now, self.me)
-                            .map(Some)
+                    match dispatch {
+                        Dispatch::QueueOnly => db
+                            .enqueue_delivery(run_id, job_id, event, &reporter, now)
+                            .map(|_| None),
+                        Dispatch::Send => db
+                            .insert_claimed_delivery(run_id, job_id, event, &reporter, now, self.me)
+                            .map(Some),
                     }
                 });
                 match inserted {
@@ -1232,7 +1261,7 @@ impl Observed<'_> {
             }
         }
 
-        if enqueue_only {
+        if dispatch == Dispatch::QueueOnly {
             self.queue_digest(&digest_reporters, digest_event_ms, overall_deadline);
             return;
         }
@@ -1416,7 +1445,7 @@ mod tests {
         std::fs::write(
             dir.path().join("config.toml"),
             if mode == "long-run" {
-                "[global]\nmin_free_bytes = \"0 B\"\n[notify]\nevents = [\"long_run\"]\nreporters = [\"discord.d\"]\n[reporters.discord.d]\nwebhook_url = \"http://127.0.0.1:1/unreachable\"\n"
+                "[global]\nmin_free_bytes = \"0 B\"\n[notify]\nevents = [\"failure\", \"long_run\"]\nreporters = [\"discord.d\"]\n[reporters.discord.d]\nwebhook_url = \"http://127.0.0.1:1/unreachable\"\n"
             } else {
                 "[global]\nmin_free_bytes = \"0 B\"\n"
             },
@@ -1937,16 +1966,18 @@ mod tests {
     }
 
     #[test]
-    fn failed_long_run_worker_queues_delivery_after_child_exit() {
+    fn failed_long_run_worker_queues_every_event_after_child_exit() {
         let (_dir, db, run) = run_failure("long-run", "long-run");
         assert!(run.long_run_fired);
         let deliveries = db.deliveries_for_run(&run.run_id).unwrap();
-        assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].event, "long_run");
-        assert_eq!(deliveries[0].state, DeliveryState::Queued);
-        assert_eq!(
-            deliveries[0].attempt_count, 0,
-            "failed worker must not trigger synchronous network work"
-        );
+        let events: Vec<_> = deliveries.iter().map(|d| d.event.as_str()).collect();
+        assert_eq!(events, ["failure", "long_run"]);
+        for delivery in &deliveries {
+            assert_eq!(delivery.state, DeliveryState::Queued);
+            assert_eq!(
+                delivery.attempt_count, 0,
+                "failed worker must not trigger synchronous network work"
+            );
+        }
     }
 }
