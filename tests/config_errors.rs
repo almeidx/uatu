@@ -604,23 +604,19 @@ fn the_job_does_not_read_the_rest_of_a_refused_config() {
 #[test]
 fn the_job_keeps_its_stdin_when_another_pipe_is_refused() {
     let env = TestEnv::new();
-    let pipe = env.dir.path().join("fifo");
-    fifo(&pipe);
-    let mut open = std::fs::File::options();
-    let mut writer = open.read(true).write(true).open(&pipe).unwrap();
-    // Not UTF-8, so it is refused at its end, without waiting for a limit.
-    std::io::Write::write_all(&mut writer, b"\xff").unwrap();
-    let closes = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(300));
-        drop(writer);
-    });
-    let mut cmd = env.cmd_raw(&["run"]);
-    cmd.arg("--data-dir").arg(env.state_dir());
-    cmd.arg("--config").arg(&pipe).args(["--", "cat"]);
-    let (code, out, err) = env.run_input(cmd, "for the job");
-    closes.join().unwrap();
-    assert_eq!((code, out.as_str()), (0, "for the job"), "{err}");
+    let mut cmd = Command::new("sh");
+    // Not UTF-8, so the config is refused at its end, without waiting.
+    cmd.args([
+        "-c",
+        "printf '\\377' | { printf 'for the job' | \
+         \"$UATU\" run --data-dir \"$STATE\" --config /dev/fd/3 -- cat; } 3<&0",
+    ])
+    .env("UATU", common::uatu_bin())
+    .env("STATE", env.state_dir());
+    let out = output_soon(cmd);
+    let err = text(out.stderr);
     assert!(err.contains("cannot read config"), "{err}");
+    assert_eq!(text(out.stdout), "for the job", "{err}");
 }
 
 #[test]
