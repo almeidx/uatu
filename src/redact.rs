@@ -230,8 +230,20 @@ mod tests {
     fn a_block_is_redacted_like_its_single_lines() {
         // `b` puts text into the output that later rules see.
         let rules = [
-            "a+", "^a", "b$", r"\ba", r"\Ab", r"a\z", r"\s+", "[^b]+", r"(?s)a.b", "x*", "a\nb",
-            r"\[RED", "b",
+            "a+",
+            "^a",
+            "b$",
+            r"\ba",
+            r"\Ab",
+            r"a\z",
+            r"\s+",
+            "[^b]+",
+            r"(?s)a.b",
+            "x*",
+            "a\nb",
+            r"\[RED",
+            "b",
+            r"(?mR)\r$",
         ];
         let blocks: [&[u8]; 8] = [
             b"a\nb\n",
