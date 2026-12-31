@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::commands::{CmdResult, Opened, StateArgs};
 use crate::db::{CaptureMeta, DeliveryRow, DeliveryState, RunRow, RunStatus};
 use crate::reconcile;
-use crate::util::{ellipsize, error, format_duration_ms, now_ms, rfc3339, warn};
+use crate::util::{ellipsize, error, format_duration_ms, now_ms, rfc3339, stderr_line, warn};
 
 #[derive(clap::Args)]
 pub struct HistoryArgs {
@@ -238,7 +238,7 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
                 args.run_id
             ));
             for c in candidates {
-                eprintln!("  {c}");
+                stderr_line(format_args!("  {c}"));
             }
             return Ok(1);
         }

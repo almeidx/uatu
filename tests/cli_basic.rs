@@ -4,6 +4,7 @@ mod common;
 
 use common::TestEnv;
 use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
 
 #[test]
 fn run_exit_7_preserved() {
@@ -120,6 +121,188 @@ fn exec_failures_map_to_127_126_125() {
         .map(|r| r["status"].as_str().unwrap())
         .collect();
     assert_eq!(statuses, vec!["start_failed"; 3]);
+}
+
+/// Stderrs that refuse every write: a full disk (ENOSPC) and a pipe whose
+/// reader is gone (EPIPE).
+fn unwritable_stderrs() -> [(&'static str, Stdio); 2] {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (_, writer) = std::io::pipe().unwrap();
+    [("/dev/full", full.into()), ("closed pipe", writer.into())]
+}
+
+#[test]
+fn job_and_exit_code_survive_a_warning_on_an_unwritable_stderr() {
+    const JOB: [&str; 3] = ["sh", "-c", "echo ran; exit 7"];
+
+    let config = TestEnv::new();
+    config.write_config("[global]\ntypo_key = true\n");
+
+    // The job's output directory cannot be created: a file has its name.
+    let capture = TestEnv::new();
+    capture.run_ok(&["run", "--", "true"]);
+    std::fs::write(capture.state_dir().join("output/job"), "").unwrap();
+
+    // Only the result of a job that already ended cannot be recorded.
+    let result = TestEnv::new();
+    result.run_ok(&["run", "--", "true"]);
+    result
+        .sql()
+        .execute_batch(
+            "CREATE TRIGGER refuse_result BEFORE UPDATE OF exit_code ON runs \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+
+    // The state directory is a file: passthrough mode.
+    let passthrough = TestEnv::new();
+    std::fs::write(passthrough.state_dir(), "").unwrap();
+
+    for (env, warning) in [
+        (&config, "typo_key"),
+        (&capture, "cannot create output dir"),
+        (&result, "cannot record run result"),
+        (&passthrough, "running passthrough"),
+    ] {
+        let run = || {
+            let mut cmd = env.cmd(&["run", "--name", "job", "--"]);
+            cmd.args(JOB);
+            cmd
+        };
+        // A writable stderr gets the warning, as one whole line.
+        let out = run().output().unwrap();
+        assert_eq!(out.status.code(), Some(7), "{warning}");
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            err.starts_with("uatu: warning: ") && err.contains(warning),
+            "{err}"
+        );
+        assert_eq!(err.find('\n'), Some(err.len() - 1), "{err:?}");
+
+        for ((name, for_uatu), (_, for_bare)) in
+            unwritable_stderrs().into_iter().zip(unwritable_stderrs())
+        {
+            let wrapped = run().stderr(for_uatu).output().unwrap();
+            let bare = Command::new(JOB[0])
+                .args(&JOB[1..])
+                .stderr(for_bare)
+                .output()
+                .unwrap();
+            assert_eq!(bare.status.code(), Some(7));
+            assert_eq!(wrapped.status, bare.status, "{warning}, {name}");
+            assert_eq!(wrapped.stdout, bare.stdout, "{warning}, {name}");
+        }
+    }
+}
+
+#[test]
+fn errors_keep_their_exit_code_on_an_unwritable_stderr() {
+    let env = TestEnv::new();
+    let passthrough = TestEnv::new();
+    std::fs::write(passthrough.state_dir(), "").unwrap();
+    let broken = TestEnv::new();
+    broken.write_config("not toml ===");
+    let reporter = TestEnv::new();
+    reporter.write_config("[reporters.discord.d]\nwebhook_url = \"http://127.0.0.1:1/x\"\n");
+    let ambiguous = TestEnv::new();
+    ambiguous.run_ok(&["run", "--", "true"]);
+    for id in ["AMBIG00A11111111111111111A", "AMBIG00B11111111111111111B"] {
+        common::insert_run_row(&ambiguous, id, "x", "success", 1, 1, 1, "b");
+    }
+
+    let missing = ["run", "--", "/definitely/not/a/binary"];
+    let no_config = ["config", "validate", "--config", "/no/such/uatu.toml"];
+    let unknown_reporter = ["notify", "test", "--reporter", "discord.nope"];
+    // The last column is how stderr starts and ends when it is writable.
+    for (env, args, code, (first, last)) in [
+        (
+            &env,
+            &missing[..],
+            127,
+            ("uatu: error: cannot start", ")\n"),
+        ),
+        (
+            &passthrough,
+            &missing,
+            127,
+            ("uatu: warning: ", "(os error 2)\n"),
+        ),
+        (
+            &env,
+            &["run", "--shell", "--", "echo", "two"],
+            2,
+            ("uatu: error: --shell requires", "after --\n"),
+        ),
+        (
+            &env,
+            &["run", "--no-such-flag", "--", "true"],
+            2,
+            ("error: unexpected argument", "'--help'.\n"),
+        ),
+        (
+            &env,
+            &["show", "ZZZZZZ"],
+            1,
+            ("uatu: error: no run matches", "\"ZZZZZZ\"\n"),
+        ),
+        (
+            &ambiguous,
+            &["show", "AMBIG"],
+            1,
+            (
+                "uatu: error: ambiguous run id prefix \"AMBIG\"; candidates:\n  AMBIG00",
+                "\n",
+            ),
+        ),
+        (
+            &env,
+            &no_config,
+            1,
+            ("error: cannot read /no/such/uatu.toml: ", "(os error 2)\n"),
+        ),
+        (
+            &broken,
+            &["config", "validate"],
+            1,
+            ("error: invalid TOML: ", "\n"),
+        ),
+        (
+            &env,
+            &unknown_reporter,
+            1,
+            (
+                "uatu: error: reporter \"discord.nope\" is not configured\n",
+                "\n  (no reporters are configured at all)\n",
+            ),
+        ),
+        (
+            &reporter,
+            &unknown_reporter,
+            1,
+            (
+                "uatu: error: reporter \"discord.nope\" is not configured\n",
+                "\n  configured reporters: discord.d\n",
+            ),
+        ),
+    ] {
+        let (writable_code, _, err) = env.run_code(args);
+        assert_eq!(writable_code, code, "{args:?}: {err}");
+        assert!(
+            err.starts_with(first) && err.ends_with(last),
+            "{args:?}: {err:?}"
+        );
+        for (name, stderr) in unwritable_stderrs() {
+            let out = env.cmd(args).stderr(stderr).output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{args:?}, {name}");
+        }
+    }
+    let runs = env.history_json();
+    let runs = runs.as_array().unwrap();
+    assert_eq!(runs.len(), 3, "every start failure is recorded");
+    assert!(runs.iter().all(|run| run["status"] == "start_failed"));
 }
 
 #[test]
