@@ -576,12 +576,26 @@ fn a_config_pipe_that_does_not_end_does_not_keep_the_job_waiting() {
 fn a_path_does_not_break_the_message_about_it() {
     let env = TestEnv::new();
     env.run_ok(&["run", "--", "true"]);
+    let path = env.dir.path().join("no\nfile");
+    directory(&path);
     for args in [&["flush"][..], &["history"], &["config", "validate"]] {
         let mut cmd = env.cmd(args);
-        let out = cmd.args(["--config", "/no\nfile"]).output().unwrap();
+        let out = cmd.arg("--config").arg(&path).output().unwrap();
         let err = text(out.stderr);
         assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
         assert!(err.contains("cannot read config"), "{args:?}: {err}");
         assert!(err.contains(r"/no\nfile"), "{args:?}: {err}");
     }
+}
+
+#[test]
+fn validate_reports_a_missing_file_like_any_other_read_error() {
+    let env = TestEnv::new();
+    let (code, out, err) = env.run_code(&["config", "validate", "--config", "/no/such/uatu.toml"]);
+    assert_eq!(code, 1);
+    assert_eq!(out, "validating /no/such/uatu.toml\n");
+    assert_eq!(
+        err,
+        "error: cannot read /no/such/uatu.toml: No such file or directory (os error 2)\n"
+    );
 }

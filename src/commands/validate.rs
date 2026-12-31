@@ -20,13 +20,17 @@ pub struct ValidateArgs {
 
 pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     let found = config::resolve_config_path(args.config.as_deref());
+    // Refuse here what reading would wait for or explain badly. What the system
+    // reports, reading reports too, and a pipe can be opened only once.
     if let Some(path) = &found
         && !std::fs::metadata(path).is_ok_and(|md| md.file_type().is_fifo())
+        && let Err(e) = config::open_config(path)
+        && e.raw_os_error().is_none()
     {
-        // Says why the runtime load refuses the file. Not for a pipe, which can
-        // be opened only once.
-        config::open_config(path)
-            .map_err(|e| format!("cannot read config {}: {e}", crate::quote::one_line(path)))?;
+        return Err(format!(
+            "cannot read config {}: {e}",
+            crate::quote::one_line(path)
+        ));
     }
     let Some(path) = found else {
         return Err(format!(

@@ -1494,8 +1494,10 @@ fn unusable_config_at_a_missing_path_or_the_default_location_is_not_ignored() {
                 .args(["-c", &hint])
                 .output()
                 .unwrap();
-            let said = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
-            assert!(said.contains(path.to_str().unwrap()), "{hint}: {said}");
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("validating {}\n", path.display())
+            );
         }
         for args in [&["history"][..], &["show", RUN], &["status"]] {
             let (code, err) = run(args);
