@@ -350,6 +350,127 @@ fn newer_schema_refused() {
     }
 }
 
+/// A WAL database at schema `version` (0 is empty) with one immediate
+/// delivery and, where the schema has digest columns, two members of one digest.
+fn old_database(version: i64) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    if version >= 1 {
+        conn.execute_batch(
+            r#"
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL,
+  next_attempt_ms INTEGER,
+  delivered_ms INTEGER,
+  last_error TEXT,
+  owner_pid INTEGER,
+  owner_start_ticks INTEGER,
+  owner_boot_id TEXT
+);
+INSERT INTO deliveries (run_id, job_id, event, reporter, state, created_ms)
+VALUES ('R1', 'job-a', 'failure', 'discord.main', 'queued', 10);
+"#,
+        )
+        .unwrap();
+    }
+    if version >= 2 {
+        conn.execute_batch(
+            r#"
+ALTER TABLE deliveries ADD COLUMN digest_period TEXT;
+ALTER TABLE deliveries ADD COLUMN digest_start_ms INTEGER;
+ALTER TABLE deliveries ADD COLUMN digest_end_ms INTEGER;
+CREATE INDEX idx_deliv_digest ON deliveries(state, event, reporter);
+INSERT INTO deliveries (run_id, job_id, event, reporter, state, created_ms,
+  digest_period, digest_start_ms, digest_end_ms)
+VALUES ('R2', 'job-a', 'digest', 'discord.main', 'queued', 10, 'daily', 0, 1000),
+       ('R3', 'job-b', 'digest', 'discord.main', 'queued', 20, 'daily', 0, 1000);
+"#,
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", version).unwrap();
+    (dir, path)
+}
+
+fn schema_version(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn failed_step_rolls_back_completely() {
+    let (_dir, path) = old_database(2);
+    let conn = Connection::open(&path).unwrap();
+    // Makes the step fail after it has dropped an index and added a column.
+    conn.execute_batch("CREATE TABLE digest_cohorts (id INTEGER)")
+        .unwrap();
+    let schema = |conn: &Connection| -> Vec<String> {
+        conn.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = schema(&conn);
+    assert!(Db::open(&path, None).is_err());
+    assert_eq!(schema(&conn), before);
+    assert_eq!(schema_version(&conn), 2);
+}
+
+#[test]
+fn deadline_is_checked_again_between_steps() {
+    let (_dir, path) = old_database(1);
+    let mut db = Db {
+        conn: Connection::open(&path).unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_millis(100);
+    db.conn
+        .wal_hook(Some(move |_: &mut _, _| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(())
+        }))
+        .unwrap();
+    let error = db
+        .migrate(&Bound {
+            deadline: Some(deadline),
+            what: "migration",
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "migration deadline exceeded");
+    assert_ne!(schema_version(&db.conn), SCHEMA_VERSION);
+}
+
+#[test]
+fn current_schema_opens_while_another_process_writes() {
+    let (_dir, db) = test_db();
+    db.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let path = db.conn.path().unwrap();
+    Db::open(Path::new(path), None).unwrap();
+}
+
+#[test]
+fn negative_version_counts_as_fresh() {
+    let (_dir, path) = old_database(0);
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", -1)
+        .unwrap();
+    let db = Db::open(&path, None).unwrap();
+    assert_eq!(schema_version(&db.conn), SCHEMA_VERSION);
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 10))
+        .unwrap();
+}
+
 #[test]
 fn prefix_resolution() {
     let (_d, db) = test_db();
