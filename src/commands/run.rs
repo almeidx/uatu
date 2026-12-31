@@ -70,8 +70,16 @@ const DIGEST_QUEUE_MAX_RESERVE: Duration = Duration::from_millis(250);
 /// child holds a pipe open.
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// How long capture may then still work on its backlog of such a pipe.
+/// How long capture may then still work on its backlog of a stream that a
+/// detached child wrote to and that did not reach its EOF.
 const CAPTURE_BACKLOG_GRACE: Duration = Duration::from_millis(500);
+
+/// A detached child wrote to a stream if more than this was read from it after
+/// the child's exit. The job itself leaves at most one full pipe behind, and
+/// 1 MiB is the largest pipe an unprivileged process gets by default
+/// (`fs.pipe-max-size`). Below this, the backlog is the job's own output and
+/// very little else, so it is finite and worth the wait.
+const MOST_LEFT_IN_PIPE: u64 = 1 << 20;
 
 /// What this run does with the copy of the child's output.
 enum CapturePlan {
@@ -354,9 +362,12 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     // EOF arrives immediately unless a detached child holds the pipe open;
     // in that case stop draining after a short grace (detached
     // children are ignored, noted in metadata when detectable). Only a
-    // stream that is still open then may lose its capture backlog.
+    // stream that a detached child wrote to, and that did not reach its EOF,
+    // may lose its capture backlog.
     let (detached, mut stdout_meta, mut stderr_meta) = match streams {
         Some(((out_pump, out_capture), (err_pump, err_capture))) => {
+            let out_at_exit = bytes_read(&out_capture);
+            let err_at_exit = bytes_read(&err_capture);
             let drain_deadline = Instant::now() + DRAIN_GRACE;
             while !(out_pump.is_finished() && err_pump.is_finished())
                 && Instant::now() < drain_deadline
@@ -364,13 +375,18 @@ pub fn cmd_run(args: RunArgs) -> i32 {
                 std::thread::sleep(Duration::from_millis(10));
             }
             stop.store(true, Ordering::SeqCst);
-            let out_open = matches!(out_pump.join(), Ok(PumpEnd::StillOpen));
-            let err_open = matches!(err_pump.join(), Ok(PumpEnd::StillOpen));
+            let out_end = out_pump.join();
+            let err_end = err_pump.join();
+            let out_flooded = bytes_read(&out_capture) - out_at_exit > MOST_LEFT_IN_PIPE;
+            let err_flooded = bytes_read(&err_capture) - err_at_exit > MOST_LEFT_IN_PIPE;
+            let out_gives_up = out_flooded && !matches!(out_end, Ok(PumpEnd::Eof));
+            let err_gives_up = err_flooded && !matches!(err_end, Ok(PumpEnd::Eof));
             let give_up_at = Instant::now() + CAPTURE_BACKLOG_GRACE;
             (
-                out_open || err_open,
-                join_capture(out_capture, out_open.then_some(give_up_at)),
-                join_capture(err_capture, err_open.then_some(give_up_at)),
+                matches!(out_end, Ok(PumpEnd::StillOpen))
+                    || matches!(err_end, Ok(PumpEnd::StillOpen)),
+                join_capture(out_capture, out_gives_up.then_some(give_up_at)),
+                join_capture(err_capture, err_gives_up.then_some(give_up_at)),
             )
         }
         None => (false, CaptureMeta::default(), CaptureMeta::default()),
@@ -765,6 +781,12 @@ fn start_stream(
         raw_total,
     });
     (handle, capture)
+}
+
+/// What the pump has read so far, if the stream is captured.
+fn bytes_read(capture: &Option<StreamCapture>) -> u64 {
+    let raw_total = capture.as_ref().map(|c| c.raw_total.load(Ordering::SeqCst));
+    raw_total.unwrap_or(0)
 }
 
 /// Wait for the capture of a stream whose pump has ended: for all of it, or
@@ -1323,6 +1345,14 @@ mod tests {
     /// all descriptors until its exec, so no test may rely on this process
     /// having closed the last copy of a pipe end.
     fn run_stopped_pump(pipe: impl Into<OwnedFd>, dest: &impl AsRawFd) -> (PumpEnd, u64) {
+        run_pump(pipe, dest, &AtomicBool::new(true))
+    }
+
+    fn run_pump(
+        pipe: impl Into<OwnedFd>,
+        dest: &impl AsRawFd,
+        stop: &AtomicBool,
+    ) -> (PumpEnd, u64) {
         let pipe = pipe.into();
         set_nonblocking(pipe.as_raw_fd());
         let raw_total = Arc::new(AtomicU64::new(0));
@@ -1331,7 +1361,7 @@ mod tests {
             capture_tx: None,
             raw_total: Arc::clone(&raw_total),
         };
-        let end = pump(input, dest.as_raw_fd(), &AtomicBool::new(true));
+        let end = pump(input, dest.as_raw_fd(), stop);
         (end, raw_total.load(Ordering::SeqCst))
     }
 
@@ -1387,6 +1417,32 @@ mod tests {
         assert_eq!((end, total), (PumpEnd::StillOpen, output.len() as u64));
         assert!(output.starts_with(&job));
         assert!(output.len() < 1 << 20, "read on: {} bytes", output.len());
+    }
+
+    #[test]
+    fn pump_sleeps_while_its_pipe_is_idle() {
+        let cpu_time = || {
+            let mut t = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+            assert_eq!(r, 0);
+            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+        };
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let dest = tempfile::NamedTempFile::new().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(400));
+                stop.store(true, Ordering::SeqCst);
+            });
+            let before = cpu_time();
+            assert_eq!(run_pump(reader, &dest, &stop), (PumpEnd::StillOpen, 0));
+            let used = cpu_time() - before;
+            assert!(used < Duration::from_millis(20), "used {used:?} of CPU");
+        });
     }
 
     #[test]

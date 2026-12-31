@@ -232,7 +232,7 @@ pub fn spawn_capture(
             meta.bytes_omitted += skipped;
             meta.reason.get_or_insert_with(|| {
                 format!(
-                    "capture was behind while a detached child held the output open; the stored output stops {skipped} bytes before the end"
+                    "a detached child kept writing and capture was behind; the stored output stops {skipped} bytes before the end"
                 )
             });
         }
@@ -338,6 +338,21 @@ mod tests {
                 "{reason}"
             );
         }
+    }
+
+    #[test]
+    fn giving_up_keeps_an_earlier_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("stdout.log");
+        let (tx, rx) = mpsc::channel();
+        let limit = Arc::new(OnceLock::from(Instant::now()));
+        let redactor = Arc::new(Redactor::empty());
+        let task = spawn_capture(Keep::Full, path, redactor, rx, limit).unwrap();
+        tx.send(b"hello\n".to_vec()).unwrap();
+        drop(tx);
+        let meta = task.join().unwrap();
+        assert!(meta.reason.unwrap().contains("cannot open capture file"));
+        assert_eq!((meta.bytes_stored, meta.bytes_omitted), (0, 6));
     }
 
     #[test]

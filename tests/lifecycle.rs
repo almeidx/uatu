@@ -535,6 +535,19 @@ fn slow_capture_config(mode: &str) -> String {
     )
 }
 
+/// Read at most `limit` bytes at up to 16 MB/s, which is slower than `yes`
+/// writes and so keeps the job's pipe full. The pause is per 64 KiB and not
+/// per read, because pipes are much smaller for a user who has many of them.
+fn read_slowly(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut output = Vec::new();
+    while output.len() < limit
+        && let Ok(1..) = (&mut reader).take(64 * 1024).read_to_end(&mut output)
+    {
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    output
+}
+
 #[test]
 fn detached_writer_that_never_pauses_does_not_hold_the_run() {
     let mut runs = [("capped", false), ("full", true)].map(|(mode, on_stderr)| {
@@ -544,7 +557,7 @@ fn detached_writer_that_never_pauses_does_not_hold_the_run() {
         let script = format!("{redirect}seq 1 20000; timeout 20 yes & exit 3");
         let mut cmd = env.cmd(&["run", "--", "sh", "-c", &script]);
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        let (mut reader, writer) = std::io::pipe().unwrap();
+        let (reader, writer) = std::io::pipe().unwrap();
         if on_stderr {
             cmd.stderr(writer);
         } else {
@@ -552,16 +565,7 @@ fn detached_writer_that_never_pauses_does_not_hold_the_run() {
         }
         let child = cmd.spawn().unwrap();
         drop(cmd); // holds the test's copy of the write end
-        // Reading slower than `yes` writes keeps the job's pipe full.
-        let output = std::thread::spawn(move || {
-            let mut output = Vec::new();
-            let mut buf = [0; 64 * 1024];
-            while let Ok(n @ 1..) = reader.read(&mut buf) {
-                output.extend_from_slice(&buf[..n]);
-                std::thread::sleep(Duration::from_millis(4));
-            }
-            output
-        });
+        let output = std::thread::spawn(move || read_slowly(reader, usize::MAX));
         (mode, on_stderr, env, child, output)
     });
     // uatu waits about 2.5s; the writer would go on for 20s.
@@ -606,18 +610,51 @@ fn detached_writer_that_never_pauses_does_not_hold_the_run() {
 }
 
 #[test]
-fn stream_that_reached_its_end_keeps_its_whole_capture() {
+fn detached_writer_whose_reader_closes_does_not_hold_the_run() {
+    let env = TestEnv::new();
+    env.write_config(&slow_capture_config("full"));
+    let mut cmd = env.cmd(&["run", "--", "sh", "-c", "timeout 20 yes & exit 3"]);
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut child = cmd.stdout(writer).stderr(Stdio::null()).spawn().unwrap();
+    drop(cmd); // holds the test's copy of the write end
+    // About 0.8s: long after the job's exit, but before uatu stops by itself.
+    // Capture needs more than 10s for this much.
+    read_slowly(reader, 12_000_000);
+    let ended = common::wait_until(Duration::from_secs(6), || {
+        child.try_wait().unwrap().is_some()
+    });
+    let _ = child.kill(); // only if it is still running
+    assert!(ended, "the run waited for the whole capture backlog");
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+
+    let run = env.latest_run();
+    let stdout = &run["stdout"];
+    let bytes = |field: &str| stdout[field].as_u64().unwrap();
+    // One read that the closed reader refused is only in the total.
+    let refused = bytes("bytes_total") - bytes("bytes_stored") - bytes("bytes_omitted");
+    assert!(refused <= 64 * 1024, "{stdout}");
+    let reason = stdout["reason"].as_str().unwrap();
+    assert!(reason.contains("a detached child"), "{reason}");
+}
+
+#[test]
+fn capture_is_complete_unless_a_detached_writer_still_holds_the_stream() {
     // Capture needs about 1.5s for the first and 5s for the others, which is
-    // longer than uatu waits for the backlog of a stream that is still held.
+    // longer than uatu waits for the backlog of a detached writer.
     let runs = [
         ("yes '' | head -c 1000000", "stdout", false),
+        // The job's own output, then a child that holds the stream quietly.
+        ("yes '' | head -c 3000000; sleep 15 &", "stdout", true),
+        ("yes '' | head -c 3000000 >&2; sleep 15 &", "stderr", true),
+        // A detached writer that closes the stream in time, while another
+        // child holds the other stream.
         (
-            "sleep 15 >/dev/null & yes '' | head -c 3000000",
+            "sleep 15 >/dev/null & (sleep 0.3; yes '' | head -c 3000000) 2>/dev/null &",
             "stdout",
             true,
         ),
         (
-            "sleep 15 2>/dev/null & yes '' | head -c 3000000 >&2",
+            "sleep 15 2>/dev/null & (sleep 0.3; yes '' | head -c 3000000 >&2) >/dev/null &",
             "stderr",
             true,
         ),
@@ -625,10 +662,11 @@ fn stream_that_reached_its_end_keeps_its_whole_capture() {
     .map(|(script, stream, detached)| {
         let env = TestEnv::new();
         env.write_config(&slow_capture_config("full"));
+        let stderr = std::fs::File::create(env.dir.path().join("stderr")).unwrap();
         let child = env
             .cmd(&["run", "--", "sh", "-c", script])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .unwrap();
         (script, stream, detached, env, child)
@@ -638,9 +676,13 @@ fn stream_that_reached_its_end_keeps_its_whole_capture() {
         let run = env.latest_run();
         assert_eq!(run["detached_children"], detached, "{script}");
         let meta = &run[stream];
-        assert_eq!(meta["bytes_stored"], meta["bytes_total"], "{script}");
+        let written = if detached { 3_000_000 } else { 1_000_000 };
+        assert_eq!(meta["bytes_total"], written, "{script}");
+        assert_eq!(meta["bytes_stored"], written, "{script}");
         assert_eq!(meta["bytes_omitted"], 0, "{script}");
         assert!(meta["reason"].is_null(), "{script}: {meta}");
+        let stderr = std::fs::read_to_string(env.dir.path().join("stderr")).unwrap();
+        assert_eq!(stderr.trim(), "", "{script}: no warning");
     }
 }
 
