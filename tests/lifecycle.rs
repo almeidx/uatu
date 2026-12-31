@@ -241,8 +241,8 @@ fn signal_ignored_at_start_does_not_end_the_run() {
     }
 }
 
-/// Make socketpair(2) fail in `cmd`, as a sandbox can.
-fn deny_socketpair(cmd: &mut std::process::Command) {
+/// Make socketpair(2) fail with `errno` in `cmd`, as a sandbox can.
+fn deny_socketpair(cmd: &mut std::process::Command, errno: libc::c_int) {
     use std::os::unix::process::CommandExt;
     unsafe {
         // The first word of the filter's input is the system call number.
@@ -256,7 +256,7 @@ fn deny_socketpair(cmd: &mut std::process::Command) {
             ),
             libc::BPF_STMT(
                 (libc::BPF_RET | libc::BPF_K) as u16,
-                libc::SECCOMP_RET_ERRNO | libc::EACCES as u32,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
             ),
             libc::BPF_STMT(
                 (libc::BPF_RET | libc::BPF_K) as u16,
@@ -284,33 +284,35 @@ fn job_starts_where_ignored_signals_cannot_be_passed_on() {
     for env in recorded_and_passthrough() {
         let not_executable = env.dir.path().join("not-executable");
         std::fs::write(&not_executable, "").unwrap();
-        for (cmd, expect) in [
-            (&["sh", "-c", "echo ran; exit 7"][..], 7),
-            (&["/nonexistent/command"], 127),
-            (&[not_executable.to_str().unwrap()], 126),
+        for (args, expect) in [
+            (&["run", "--", "sh", "-c", "echo ran; exit 7"][..], 7),
+            (&["run", "--shell", "--", "echo ran; exit 7"], 7),
+            (&["run", "--", "/nonexistent/command"], 127),
+            (&["run", "--", not_executable.to_str().unwrap()], 126),
         ] {
-            let args = [&["run", "--"], cmd].concat();
             let start_error = |err: &str| {
                 let line = err.lines().find(|l| l.contains("cannot start command"));
                 line.map(str::to_string)
             };
-            let normal = output_with_ignored(env.cmd(&args), &[]);
+            let normal = output_with_ignored(env.cmd(args), &[]);
             let normal_err = String::from_utf8_lossy(&normal.stderr);
             // An ignored SIGHUP is inherited without a hook, so nothing is lost.
-            for (sig, lost) in [
-                (libc::SIGCHLD, true),
-                (libc::SIGPIPE, true),
-                (libc::SIGHUP, false),
+            // EACCES is also what a command that is not executable gives.
+            for (sig, errno, lost) in [
+                (libc::SIGCHLD, libc::EACCES, true),
+                (libc::SIGPIPE, libc::EACCES, true),
+                (libc::SIGPIPE, libc::ENOSYS, true),
+                (libc::SIGHUP, libc::EACCES, false),
             ] {
-                let mut denied = env.cmd(&args);
-                deny_socketpair(&mut denied);
+                let mut denied = env.cmd(args);
+                deny_socketpair(&mut denied, errno);
                 let out = output_with_ignored(denied, &[sig]);
                 let err = String::from_utf8_lossy(&out.stderr);
-                assert_eq!(out.status.code(), Some(expect), "{cmd:?}: {err}");
-                assert_eq!(out.stdout, normal.stdout, "{cmd:?}: ran once");
-                assert_eq!(start_error(&err), start_error(&normal_err), "{cmd:?}");
-                let warned = err.contains(LOST);
-                assert_eq!(warned, lost && expect == 7, "{cmd:?}, {sig}: {err}");
+                let context = format!("{args:?}, {sig}, errno {errno}: {err}");
+                assert_eq!(out.status.code(), Some(expect), "{context}");
+                assert_eq!(out.stdout, normal.stdout, "ran once: {context}");
+                assert_eq!(start_error(&err), start_error(&normal_err), "{context}");
+                assert_eq!(err.contains(LOST), lost && expect == 7, "{context}");
             }
         }
     }
