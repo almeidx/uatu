@@ -16,6 +16,7 @@ jiff = "1.1.1"
 lettre = { version = "0.11.27", default-features = false, features = ["smtp-transport", "builder", "hostname", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
 libc = "0.2.192"
 rand = "0.10.5"
+regex-syntax = "0.8.12"
 regex = "1.13.2"
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "json"] }
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }

@@ -175,7 +175,7 @@ impl Sink {
         }
     }
 
-    /// One redacted line (or fragment) arrives here.
+    /// The redacted lines of one chunk (or a fragment) arrive here.
     fn accept(&mut self, data: &[u8]) {
         let Phase::Storing { file, region } = &mut self.phase else {
             self.omitted += data.len() as u64;
@@ -255,12 +255,8 @@ pub fn spawn_capture(
     crate::worker::spawn("uatu-capture", move || {
         let mut sink = Sink::open(keep, path);
         let mut asm = LineAssembler::new(LINE_BUF_CAP);
-        let mut emit = |line: &[u8], complete: bool| {
-            let mut red = redactor.redact_bytes(line).into_owned();
-            if complete {
-                red.push(b'\n');
-            }
-            sink.accept(&red);
+        let mut emit = |lines: &[u8], _complete: bool| {
+            sink.accept(&redactor.redact_lines(lines));
         };
         let mut skipped = 0;
         for chunk in rx {
