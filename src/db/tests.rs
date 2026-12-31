@@ -754,7 +754,7 @@ const OPERATIONS: [(&str, Option<Settlement<'static>>); 7] = [
 
 /// Every state, as assignments over a row that `me` has just claimed. The
 /// operations run at 500.
-fn delivery_states() -> [(&'static str, String); 8] {
+fn delivery_states() -> [(&'static str, String); 9] {
     let owned = |owner: &Liveness| {
         format!(
             "owner_pid={}, owner_start_ticks={}, owner_boot_id='{}'",
@@ -787,6 +787,14 @@ fn delivery_states() -> [(&'static str, String); 8] {
         (
             "delivered",
             format!("state='delivered', delivered_ms=450, last_error=NULL, {nobody}"),
+        ),
+        // uatu 1.0.3 left the owner on an immediate row it had settled.
+        (
+            "delivered by 1.0.3, owner kept",
+            format!(
+                "state='delivered', delivered_ms=450, last_error=NULL, {}",
+                owned(&dead_owner(10))
+            ),
         ),
         ("expired", format!("state='expired', {nobody}")),
     ]
