@@ -6,6 +6,11 @@
 //! - `sending → queued | delivered | expired` only by a [`Settlement`], from
 //!   the owner's [`Claim`] or, once that owner is dead, by orphan requeue.
 //!
+//! Immediate rows have one more, the released send: a live owner can be judged
+//! dead and lose its row to `queued` while it is sending. What came of that
+//! send is still true, so `queued → delivered | queued` records it as long as
+//! nobody else holds the row.
+//!
 //! `delivered` and `expired` are final.
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -68,16 +73,16 @@ pub(super) const HELD: &str = "state='sending' AND CASE WHEN ?2 IS NULL
   THEN owner_pid IS NULL OR owner_start_ticks IS NULL OR owner_boot_id IS NULL
   ELSE owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4 END";
 
-/// Assignments every settlement makes. The attempt counts only for what was
-/// `sending`, not for memberships that queued up behind it.
-pub(super) const SETTLED: &str = "state=?5, attempt_count=attempt_count+?6*(state='sending'),
+/// Assignments every settlement makes. `?6`, the attempts to add, and `?7`,
+/// the next attempt, are left to each statement.
+pub(super) const SETTLED: &str = "state=?5,
   delivered_ms=COALESCE(?8, delivered_ms),
   last_error=CASE WHEN ?5='delivered' THEN NULL ELSE COALESCE(?9, last_error) END,
   owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL";
 
 impl Settlement<'_> {
-    /// Run `update`, built from [`SETTLED`] and [`HELD`], binding `?1` to
-    /// `id` and `?7` to the next attempt. Returns the rows changed.
+    /// Run `update`, built from [`SETTLED`], with `id` as `?1` and `owner` as
+    /// [`HELD`] reads it. Returns the rows changed.
     pub(super) fn apply(
         self,
         conn: &Connection,
@@ -256,14 +261,40 @@ RETURNING *"#,
         Ok(row.map(|row| Claim { row, owner }))
     }
 
-    /// Returns whether it applied: `false` means `claim` no longer holds the
-    /// row and nothing changed.
+    /// Returns whether it applied. `false`, changing nothing, when `claim` no
+    /// longer holds the row and this is not the outcome of a released send.
     pub fn settle_delivery(
         &self,
         claim: &Claim<'_, DeliveryRow>,
         settlement: Settlement<'_>,
     ) -> Result<bool, StateError> {
-        self.settle_row(claim.id, Some(claim.owner), settlement)
+        if self.settle_row(claim.id, Some(claim.owner), settlement)? {
+            return Ok(true);
+        }
+        match settlement {
+            Settlement::Delivered { .. } | Settlement::Failed { .. } => {
+                self.record_released_send(claim, settlement)
+            }
+            Settlement::Released { .. } | Settlement::Expired { .. } => Ok(false),
+        }
+    }
+
+    /// The released send: store what came of an attempt whose row went back
+    /// to `queued` during it, so that the alert is not sent again, or not
+    /// before the endpoint allows. Never touches a row that another owner
+    /// holds or that is final. If another owner has failed and queued the row
+    /// since, the later of the two retry times stands.
+    fn record_released_send(
+        &self,
+        claim: &Claim<'_, DeliveryRow>,
+        outcome: Settlement<'_>,
+    ) -> Result<bool, StateError> {
+        let update = format!(
+            r#"UPDATE deliveries SET {SETTLED}, attempt_count=attempt_count+?6,
+  next_attempt_ms=MAX(next_attempt_ms, COALESCE(?7, next_attempt_ms))
+WHERE id=?1 AND state='queued'"#
+        );
+        Ok(outcome.apply(&self.conn, &update, claim.id, None)? == 1)
     }
 
     /// Release a listed `sending` row whose owner is dead or incomplete.
@@ -288,7 +319,8 @@ RETURNING *"#,
         settlement: Settlement<'_>,
     ) -> Result<bool, StateError> {
         let update = format!(
-            r#"UPDATE deliveries SET {SETTLED}, next_attempt_ms=COALESCE(?7, next_attempt_ms)
+            r#"UPDATE deliveries SET {SETTLED}, attempt_count=attempt_count+?6,
+  next_attempt_ms=COALESCE(?7, next_attempt_ms)
 WHERE id=?1 AND digest_cohort_id IS NULL AND {HELD}"#
         );
         Ok(settlement.apply(&self.conn, &update, id, owner)? == 1)

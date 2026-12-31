@@ -559,15 +559,18 @@ ORDER BY {order} LIMIT {limit}"#
     ) -> Result<Option<usize>, StateError> {
         let tx = self.conn.unchecked_transaction()?;
         let cohort = format!(
-            "UPDATE digest_cohorts SET {SETTLED}, next_attempt_ms=?7 WHERE id=?1 AND {HELD}"
+            r#"UPDATE digest_cohorts SET {SETTLED}, attempt_count=attempt_count+?6, next_attempt_ms=?7
+WHERE id=?1 AND {HELD}"#
         );
         if settlement.apply(&tx, &cohort, cohort_id, owner)? == 0 {
             return Ok(None);
         }
         // Members that queued up during the attempt share its outcome, except
-        // that a delivered digest did not include them.
+        // that a delivered digest did not include them and that no attempt is
+        // counted for them.
         let members = format!(
-            r#"UPDATE deliveries SET {SETTLED}, next_attempt_ms=COALESCE(?7, next_attempt_ms)
+            r#"UPDATE deliveries SET {SETTLED}, attempt_count=attempt_count+?6*(state='sending'),
+  next_attempt_ms=COALESCE(?7, next_attempt_ms)
 WHERE digest_cohort_id=?1 AND state IN ('queued', 'sending')
   AND (?5!='delivered' OR ({HELD}))"#
         );

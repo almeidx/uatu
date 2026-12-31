@@ -1233,6 +1233,37 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
     assert_eq!(state, "delivered");
 }
 
+/// A process with another view of /proc, as in a container, judges a live
+/// sender dead. Simulated by doctoring the owner's boot id during the send.
+#[test]
+fn alert_released_during_its_send_is_not_sent_again() {
+    let server = FakeDiscord::start(vec![Behavior::Hang(Duration::from_secs(2))]);
+    let env = TestEnv::new();
+    env.write_config(&discord_config(&server.url(), r#"["success"]"#));
+    let mut run = env.cmd(&["run", "--", "true"]).spawn().unwrap();
+    assert!(
+        common::wait_until(Duration::from_secs(10), || server.hit_count() == 1),
+        "the alert is being sent"
+    );
+    let sql = env.sql();
+    sql.execute("UPDATE deliveries SET owner_boot_id='dead-boot'", [])
+        .unwrap();
+    env.run_ok(&["history"]);
+    let row = || -> (String, i64) {
+        sql.query_row("SELECT state, attempt_count FROM deliveries", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+    assert_eq!(row(), ("queued".to_string(), 0), "released during the send");
+
+    // The wrapper ends with an opportunistic flush of its own.
+    assert!(run.wait().unwrap().success());
+    env.run_ok(&["flush"]);
+    assert_eq!(server.hit_count(), 1);
+    assert_eq!(row(), ("delivered".to_string(), 1));
+}
+
 /// `history` requeues orphans without the flush lock. Here it lists two, then
 /// stalls in its operational log (a FIFO nobody reads yet) after requeuing the
 /// first, while `flush` requeues and delivers the second.

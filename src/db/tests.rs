@@ -754,7 +754,7 @@ const OPERATIONS: [(&str, Option<Settlement<'static>>); 7] = [
 
 /// Every state, as assignments over a row that `me` has just claimed. The
 /// operations run at 500.
-fn delivery_states() -> [(&'static str, String); 9] {
+fn delivery_states() -> [(&'static str, String); 12] {
     let owned = |owner: &Liveness| {
         format!(
             "owner_pid={}, owner_start_ticks={}, owner_boot_id='{}'",
@@ -768,6 +768,11 @@ fn delivery_states() -> [(&'static str, String); 9] {
             "not due",
             format!("state='queued', next_attempt_ms=501, {nobody}"),
         ),
+        // Later than the retry that "fail" asks for.
+        (
+            "backed off",
+            format!("state='queued', next_attempt_ms=1000, {nobody}"),
+        ),
         (
             "mine",
             format!("state='sending', {}", owned(&dead_owner(10))),
@@ -780,9 +785,15 @@ fn delivery_states() -> [(&'static str, String); 9] {
             "taken, alive",
             format!("state='sending', {}", owned(&crate::liveness::current())),
         ),
+        // Each owner column missing on its own.
+        ("no pid", "state='sending', owner_pid=NULL".to_string()),
         (
-            "ownerless",
-            format!("state='sending', {nobody}, owner_pid=10"),
+            "no start ticks",
+            "state='sending', owner_start_ticks=NULL".to_string(),
+        ),
+        (
+            "no boot id",
+            "state='sending', owner_boot_id=NULL".to_string(),
         ),
         (
             "delivered",
@@ -839,11 +850,17 @@ fn delivery_state_machine() {
 
             let after = match (state, operation) {
                 ("due", "claim") => Some("sending 2 400 - old 12/20/boot-a"),
-                ("mine", "deliver") => Some("delivered 3 400 600 - -/-/-"),
-                ("mine", "fail") => Some("queued 3 900 - boom -/-/-"),
+                // From the queued states, these are released sends.
+                ("mine" | "due", "deliver") => Some("delivered 3 400 600 - -/-/-"),
+                ("not due", "deliver") => Some("delivered 3 501 600 - -/-/-"),
+                ("backed off", "deliver") => Some("delivered 3 1000 600 - -/-/-"),
+                ("mine" | "due" | "not due", "fail") => Some("queued 3 900 - boom -/-/-"),
+                ("backed off", "fail") => Some("queued 3 1000 - boom -/-/-"),
                 ("mine", "expire") => Some("expired 2 400 - gave-up -/-/-"),
                 ("mine", "release" | "requeue" | "late requeue")
-                | ("taken" | "ownerless", "requeue") => Some("queued 2 700 - old -/-/-"),
+                | ("taken" | "no pid" | "no start ticks" | "no boot id", "requeue") => {
+                    Some("queued 2 700 - old -/-/-")
+                }
                 _ => None,
             };
             assert_eq!(applied, after.is_some(), "{operation} on {state}");
@@ -933,7 +950,7 @@ UPDATE deliveries SET state='expired' WHERE id={late}
                     "expired 0 400 - gave-up -/-/-",
                 ]),
                 ("mine", "release" | "requeue" | "late requeue")
-                | ("taken" | "ownerless", "requeue") => Some([
+                | ("taken" | "no pid" | "no start ticks" | "no boot id", "requeue") => Some([
                     "queued 2 700 - old -/-/-",
                     "queued 2 700 - old -/-/-",
                     "queued 0 700 - - -/-/-",
@@ -995,6 +1012,49 @@ fn late_orphan_requeue_leaves_a_reclaimed_or_delivered_row_alone() {
         lifecycle(&late, "deliveries", orphan.id),
         "delivered 1 200 400 - -/-/-"
     );
+}
+
+/// A live sender judged dead loses its row mid-send. What came of the send is
+/// stored all the same, unless another owner holds the row by then.
+#[test]
+fn a_released_send_is_recorded_unless_the_row_was_claimed_again() {
+    let (dir, sender) = test_db();
+    let other = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+    let (me, them) = (dead_owner(10), dead_owner(11));
+    let delivered = Settlement::Delivered { at_ms: 600 };
+    let failed = Settlement::Failed {
+        retry_at_ms: 900,
+        error: "boom",
+    };
+    for (outcome, stored) in [
+        (delivered, "delivered 1 200 600 - -/-/-"),
+        (failed, "queued 1 900 - boom -/-/-"),
+    ] {
+        let released = || {
+            let claim = sender
+                .insert_claimed_delivery("R1", "j", "failure", "discord.d", 100, &me)
+                .unwrap();
+            assert!(other.requeue_orphaned_delivery(&claim, 200).unwrap());
+            claim
+        };
+        let claim = released();
+        assert!(sender.settle_delivery(&claim, outcome).unwrap());
+        assert_eq!(lifecycle(&other, "deliveries", claim.id), stored);
+        assert!(
+            other
+                .claim_delivery(claim.id, &them, 899)
+                .unwrap()
+                .is_none()
+        );
+
+        let claim = released();
+        other.claim_delivery(claim.id, &them, 200).unwrap().unwrap();
+        assert!(!sender.settle_delivery(&claim, outcome).unwrap());
+        assert_eq!(
+            lifecycle(&other, "deliveries", claim.id),
+            "sending 0 200 - - 11/20/boot-a"
+        );
+    }
 }
 
 /// A listing can be out of date by the time its rows are claimed.

@@ -682,8 +682,8 @@ mod tests {
     }
 
     /// Settle one claimed row after `attempt` came out, and return the log
-    /// entry with the row's final state. With `lost`, the row has been
-    /// released to the queue behind the claim's back.
+    /// entry with the row's final state. With `lost`, another owner has taken
+    /// the row over behind the claim's back.
     fn settled(
         attempt: Attempt,
         lost: bool,
@@ -707,6 +707,11 @@ mod tests {
             .unwrap();
         if lost {
             assert!(db.requeue_orphaned_delivery(&claim, 200).unwrap());
+            let other = Liveness {
+                pid: 11,
+                ..owner.clone()
+            };
+            db.claim_delivery(claim.id, &other, 200).unwrap().unwrap();
         }
         settle(&ctx, "it", Vec::new(), 0, attempt, deadline, |settlement| {
             db.settle_delivery(&claim, settlement)
@@ -766,7 +771,7 @@ mod tests {
 
             let (entry, after) = settled(attempt(), true, None);
             let entry = entry.expect("logged");
-            assert_eq!(after, "queued", "{entry}");
+            assert_eq!(after, "sending", "{entry}");
             assert_eq!(entry["event"], lost_event);
             assert_eq!(
                 entry["message"],
