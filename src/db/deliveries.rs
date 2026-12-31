@@ -268,15 +268,18 @@ RETURNING *"#,
         claim: &Claim<'_, DeliveryRow>,
         settlement: Settlement<'_>,
     ) -> Result<bool, StateError> {
-        if self.settle_row(claim.id, Some(claim.owner), settlement)? {
-            return Ok(true);
-        }
-        match settlement {
-            Settlement::Delivered { .. } | Settlement::Failed { .. } => {
-                self.record_released_send(claim, settlement)
-            }
-            Settlement::Released { .. } | Settlement::Expired { .. } => Ok(false),
-        }
+        // One transaction, so that a deadline bounds a single lock wait: the
+        // first UPDATE takes the write lock even when it matches nothing.
+        let tx = self.conn.unchecked_transaction()?;
+        let applied = self.settle_row(claim.id, Some(claim.owner), settlement)?
+            || match settlement {
+                Settlement::Delivered { .. } | Settlement::Failed { .. } => {
+                    self.record_released_send(claim, settlement)?
+                }
+                Settlement::Released { .. } | Settlement::Expired { .. } => false,
+            };
+        tx.commit()?;
+        Ok(applied)
     }
 
     /// The released send: store what came of an attempt whose row went back
