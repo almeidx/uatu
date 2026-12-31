@@ -674,7 +674,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
             out.invalid = Some(format!(
                 "invalid TOML in {}: {}",
                 path.display(),
-                without_source_line(&e)
+                without_source_line(&text, &e)
             ));
             return out;
         }
@@ -687,12 +687,22 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     out
 }
 
-/// A syntax error without the source line that its `Display` quotes: the
-/// position, which is the first line, and the parser's fixed text.
-fn without_source_line(e: &toml::de::Error) -> String {
-    let report = e.to_string();
-    let position = report.lines().next().unwrap_or_default();
-    format!("{position}: {}", e.message())
+/// Why `text` is not a config, without the source line that `Display` quotes:
+/// the position and what is wrong there.
+fn without_source_line(text: &str, e: &toml::de::Error) -> String {
+    // The parser itself uses only fixed text. What it accepts can still fail to
+    // become a `toml::Value`, and that error quotes the value: a number that
+    // needs more than 64 bits.
+    let what = match toml::de::DeTable::parse(text) {
+        Err(_) => e.message().to_string(),
+        Ok(_) => without_value(e),
+    };
+    match e.to_string().lines().next() {
+        Some(position) if position.starts_with("TOML parse error at ") => {
+            format!("{position}: {what}")
+        }
+        _ => what,
+    }
 }
 
 /// A type or value error without the value. serde and the value types of this
@@ -1366,6 +1376,27 @@ digest = "off"
             "Tb3gVz8aFk6X",
             "773190486215",
         ];
+        // Refused at different points: some by the parser, some because they do
+        // not fit into 64 or 128 bits, some for their type.
+        const NUMBERS: [&str; 12] = [
+            "18273645546372819105",
+            "-18273645546372819105",
+            "+182736455463728191052837",
+            "-182736455463728191052837",
+            "182736455463728191052837465564738291928374655",
+            "-182736455463728191052837465564738291928374655",
+            "0x26b1f5a8c3d79e40b6a1",
+            "0o7351624073516240735162407351",
+            "1827364.5546372",
+            "-1827364.5546372e400",
+            "1987-06-05T04:03:02Z",
+            "1987-06-05T04:03:02.99.1",
+        ];
+        let decimal = |digits, radix| u128::from_str_radix(digits, radix).unwrap().to_string();
+        let shown = [
+            decimal("26b1f5a8c3d79e40b6a1", 16),
+            decimal("7351624073516240735162407351", 8),
+        ];
         let [hook, password, literal, pattern, token, number] = SECRETS;
         let config = format!(
             "[redaction]\n\
@@ -1411,7 +1442,14 @@ digest = "off"
                     format!("{number}.5"),
                 ]
             });
-            damaged.extend(replacements.map(|new| config.replacen(old, &new, 1)));
+            let numbers = NUMBERS
+                .iter()
+                .flat_map(|n| [n.to_string(), format!("[{n}]"), format!("{{ x = {n} }}")]);
+            damaged.extend(
+                replacements
+                    .chain(numbers)
+                    .map(|new| config.replacen(old, &new, 1)),
+            );
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -1425,7 +1463,8 @@ digest = "off"
             said.extend(loaded.retention_invalid);
             said.extend(loaded.invalid);
             explained += usize::from(!said.is_empty());
-            for secret in SECRETS {
+            let shown = shown.iter().map(String::as_str);
+            for secret in SECRETS.into_iter().chain(NUMBERS).chain(shown) {
                 for piece in secret.as_bytes().windows(6) {
                     let piece = std::str::from_utf8(piece).unwrap();
                     assert!(!said.contains(piece), "{said}\nfor:\n{text}");

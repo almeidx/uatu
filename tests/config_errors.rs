@@ -49,6 +49,15 @@ fn a_refused_config_is_explained_without_quoting_it() {
             bad_smtp("password = SEKRIT"),
             "line 4, column 12: string values must be quoted",
         ),
+        (
+            bad_smtp("recipients = [\"SEKRIT\""),
+            "unclosed array, expected `]`",
+        ),
+        // Valid TOML, but too long for an integer.
+        (
+            bad_smtp("password = 123456789012345678901234"),
+            "line 4, column 12: invalid type: integer, expected any valid TOML value",
+        ),
         // The reporter's name is missing from the table header.
         (
             "[reporters.discord]\nwebhook_url = \"https://x/SEKRIT\"\n".to_string(),
