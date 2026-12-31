@@ -1112,6 +1112,153 @@ mod tests {
         );
     }
 
+    fn email_body(ctx: &DigestMsgCtx<'_>, cap: usize) -> String {
+        digest_email_message(ctx, Some(cap)).1
+    }
+
+    /// A complete cohort of successful jobs, given as (id, schedule label).
+    fn jobs_only(jobs: &[(&str, Option<&str>)]) -> DigestSummary {
+        DigestSummary {
+            total_jobs: jobs.len() as u64,
+            job_summaries: jobs
+                .iter()
+                .map(|(job_id, schedule)| {
+                    let latest = latest("success", 0, None, *schedule);
+                    job(job_id, 1, counts(1, 0, 0, 0, 0), None, latest)
+                })
+                .collect(),
+            ..DigestSummary::default()
+        }
+    }
+
+    #[test]
+    fn digest_shows_the_footer_alone_when_nothing_else_fits() {
+        let summary = jobs_only(&[("a", None)]);
+        let footer = "omitted: 1 job summary";
+        assert_eq!(email_body(&digest_ctx(&summary), footer.len()), footer);
+    }
+
+    #[test]
+    fn digest_leaves_out_an_oversized_schedule() {
+        let label = "s".repeat(DIGEST_MAX_FIELD_CHARS + 1);
+        let summary = jobs_only(&[("a", Some(&label))]);
+        let ctx = digest_ctx(&summary);
+        for body in [
+            email_body(&ctx, usize::MAX),
+            discord_digest_description(&ctx, 4096),
+        ] {
+            assert!(body.contains("latest"), "{body}");
+            assert!(!body.contains("schedule"), "{body}");
+        }
+    }
+
+    #[test]
+    fn digest_drops_only_the_schedule_that_does_not_fit() {
+        let summary = jobs_only(&[("a", Some("first")), ("b", Some("second"))]);
+        let ctx = digest_ctx(&summary);
+        let full = email_body(&ctx, usize::MAX);
+        assert_eq!(
+            email_body(&ctx, full.chars().count() - 1),
+            full.replace("; schedule=second", "")
+        );
+    }
+
+    #[test]
+    fn digest_skips_only_the_base_line_that_does_not_fit() {
+        let host = "h".repeat(400);
+        let summary = jobs_only(&[("a", None)]);
+        let ctx = DigestMsgCtx {
+            recorded_host: &host,
+            ..digest_ctx(&summary)
+        };
+        let full = email_body(&ctx, usize::MAX);
+        let without_host = full.replace(&format!("host: {host}\n"), "");
+        assert_eq!(email_body(&ctx, without_host.chars().count()), without_host);
+    }
+
+    #[test]
+    fn digest_admits_jobs_before_problem_details() {
+        let summary = DigestSummary {
+            total_executions: 1,
+            statuses: counts(0, 1, 0, 0, 0),
+            problem_details: vec![detail("a", "1", "failure", 0, None)],
+            ..jobs_only(&[("a", None)])
+        };
+        let ctx = digest_ctx(&summary);
+        let full = email_body(&ctx, usize::MAX);
+        let body = email_body(&ctx, full.chars().count() - 1);
+        assert_eq!(digest_shown(&body, DigestFormat::Email), (1, 0), "{body}");
+        assert!(body.ends_with("\nomitted: 1 execution detail"), "{body}");
+    }
+
+    #[test]
+    fn digest_admits_nothing_after_a_job_or_problem_that_does_not_fit() {
+        // Without the long id, the cap has room for the entry after it.
+        let long = "a".repeat(400);
+        let jobs = jobs_only(&[(&long, None), ("b", None)]);
+        let executions = DigestSummary {
+            total_executions: 2,
+            statuses: counts(1, 1, 0, 0, 0),
+            problem_details: vec![detail(&long, "problem", "failure", 0, None)],
+            success_details: vec![detail("b", "success", "success", 0, None)],
+            ..DigestSummary::default()
+        };
+        for (summary, omitted) in [
+            (jobs, "statuses: none\nomitted: 2 job summaries"),
+            (
+                executions,
+                "statuses: success=1, failure=1\nomitted: 2 execution details",
+            ),
+        ] {
+            let ctx = digest_ctx(&summary);
+            let cap = email_body(&ctx, usize::MAX).chars().count() - long.len();
+            let body = email_body(&ctx, cap);
+            assert!(body.ends_with(omitted), "{body}");
+        }
+    }
+
+    #[test]
+    fn digest_details_shorter_than_the_footer_stop_at_the_first_misfit() {
+        // Epoch timestamps make a detail line shorter than the footer, so both
+        // details without a footer fit where one detail with a footer does not.
+        for (status, statuses) in [
+            ("failure", counts(0, 2, 0, 0, 0)),
+            ("success", counts(2, 0, 0, 0, 0)),
+        ] {
+            let details = vec![
+                detail("a", "1", status, 0, None),
+                detail("a", "2", status, 0, None),
+            ];
+            let mut summary = DigestSummary {
+                total_executions: 2,
+                statuses,
+                ..DigestSummary::default()
+            };
+            if status == "success" {
+                summary.success_details = details;
+            } else {
+                summary.problem_details = details;
+            }
+
+            // The complete digest is tried first, so it needs no footer room.
+            let ctx = digest_ctx(&summary);
+            let full = discord_digest_description(&ctx, 4096);
+            assert_eq!(digest_shown(&full, DigestFormat::Discord), (0, 2));
+            assert_eq!(discord_digest_description(&ctx, full.chars().count()), full);
+
+            // An identity line that does not fit rules the complete digest out.
+            let host = "h".repeat(400);
+            let ctx = DigestMsgCtx {
+                recorded_host: &host,
+                ..digest_ctx(&summary)
+            };
+            let identity = full.lines().next().unwrap().chars().count() + 1;
+            let body = discord_digest_description(&ctx, full.chars().count() - identity);
+            assert!(body.starts_with("**2 executions**"), "{body}");
+            assert!(body.ends_with("omitted: 2 execution details"), "{body}");
+        }
+    }
+
     #[test]
     fn digest_defensively_bounds_every_preaggregated_prefix() {
         let base = 1_700_000_000_000;
