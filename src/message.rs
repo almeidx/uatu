@@ -525,6 +525,21 @@ recipients = ["o@x"]
     }
 
     #[test]
+    fn reason_is_redacted_as_recorded_and_then_folded() {
+        // Folded first, the text would no longer match the configured secret.
+        let redactor = Redactor::new(&["two  spaces".into()], &[], &[]).unwrap();
+        let meta = CaptureMeta {
+            reason: Some("open two  spaces:\r\n\tno\rroom\there\n".into()),
+            ..CaptureMeta::default()
+        };
+        let snippet = Snippet::new("stdout", &meta, true, &redactor);
+        assert_eq!(
+            snippet.gap,
+            "stdout not stored: open [REDACTED]: no room here"
+        );
+    }
+
+    #[test]
     fn email_subject_format_and_delayed_marker() {
         let run = sample_run();
         let ctx = MsgCtx {
