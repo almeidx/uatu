@@ -78,12 +78,12 @@ pub fn stderr_line(line: impl std::fmt::Display) {
         *patience = patience.saturating_sub(STDERR_TICK);
         used_up
     };
-    let (done, written) = mpsc::channel::<()>();
+    let (done, written) = mpsc::channel();
     let writer = crate::worker::spawn("uatu-message", {
         let line = Arc::clone(&line);
         move || {
             let _ = std::io::stderr().write_all(line.as_bytes());
-            drop(done);
+            let _ = done.send(unsafe { libc::gettid() });
         }
     });
     let Ok(writer) = writer else {
@@ -101,14 +101,34 @@ pub fn stderr_line(line: impl std::fmt::Display) {
         }
         return;
     };
-    while written.recv_timeout(STDERR_TICK) == Err(RecvTimeoutError::Timeout) {
-        // While stderr is ready, only the thread or a disk is slow.
-        if !stderr_ready() && out_of_patience() {
-            *stuck = Some(writer);
+    let tid = loop {
+        match written.recv_timeout(STDERR_TICK) {
+            // While stderr is ready, only the thread or a disk is slow.
+            Err(RecvTimeoutError::Timeout) if !stderr_ready() && out_of_patience() => {
+                *stuck = Some(writer);
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            written => break written,
+        }
+    };
+    let _ = writer.join();
+    if let Ok(tid) = tid {
+        wait_for_process_slot(tid);
+    }
+}
+
+/// Wait until a joined thread no longer counts as a process of the user or the
+/// cgroup: with one slot left, the job could not start. `join` returns a little
+/// earlier. The kernel gives the slot back before the thread id disappears.
+fn wait_for_process_slot(tid: libc::pid_t) {
+    // At least 50 ms. It normally takes a fraction of one.
+    for _ in 0..1000 {
+        if unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) } != 0 {
             return;
         }
+        std::thread::sleep(Duration::from_micros(50));
     }
-    let _ = writer.join();
 }
 
 /// Whether stderr takes output, or reports an error, at this moment.
@@ -419,6 +439,75 @@ pub(crate) use outln;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_writers() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|name| name == "uatu-message\n")
+            .count()
+    }
+
+    // The tests below run this in a process with a stderr of its own.
+    #[test]
+    fn impatient_stderr_child() {
+        let Ok(mode) = std::env::var("UATU_TEST_STDERR") else {
+            return;
+        };
+        limit_stderr_waits();
+        match mode.as_str() {
+            "slots" => {
+                for _ in 0..300 {
+                    stderr_line("line");
+                    assert_eq!(count_writers(), 0);
+                }
+            }
+            "slow write" => {
+                // Stderr is a file, so it is ready, but the write has to wait.
+                let (held, is_held) = mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _stderr = std::io::stderr().lock();
+                    held.send(()).unwrap();
+                    std::thread::sleep(STDERR_PATIENCE * 3 / 2);
+                });
+                is_held.recv().unwrap();
+                stderr_line("line");
+                assert_eq!(count_writers(), 0);
+                holder.join().unwrap();
+            }
+            _ => panic!("unknown mode"),
+        }
+    }
+
+    fn run_impatient_stderr_child(mode: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "util::tests::impatient_stderr_child",
+                "--nocapture",
+            ])
+            .env("UATU_TEST_STDERR", mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&path).unwrap())
+            .status()
+            .unwrap();
+        let err = std::fs::read_to_string(&path).unwrap();
+        assert!(status.success(), "{err}");
+        err
+    }
+
+    #[test]
+    fn a_printed_line_leaves_the_last_process_slot_to_the_job() {
+        let err = run_impatient_stderr_child("slots");
+        assert_eq!(err, "line\n".repeat(300));
+    }
+
+    #[test]
+    fn a_slow_write_to_a_ready_stderr_uses_up_no_patience() {
+        assert_eq!(run_impatient_stderr_child("slow write"), "line\n");
+    }
 
     #[test]
     fn durations_parse() {

@@ -275,6 +275,42 @@ fn many_warnings_hold_the_job_only_once_on_a_stuck_stderr() {
 }
 
 #[test]
+fn warnings_share_one_limit_on_a_stderr_that_is_read_slowly() {
+    const WARNINGS: usize = 100;
+    let env = TestEnv::new();
+    // Each warning takes a page of the pipe for itself.
+    let typos: String = (0..WARNINGS)
+        .map(|i| format!("{}{i} = true\n", "k".repeat(3900)))
+        .collect();
+    env.write_config(&format!("[global]\n{typos}"));
+    let (mut reader, writer, _) = blocking_pipe(0);
+    let mut child = env
+        .cmd(&["run", "--", "true"])
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+
+    // Every warning waits for about 0.1s, much less than the limit. So all of
+    // them would arrive if each had a limit of its own.
+    let mut got = Vec::new();
+    let mut page = vec![0; 64 * 1024];
+    loop {
+        std::thread::sleep(Duration::from_millis(100));
+        let n = reader.read(&mut page).unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&page[..n]);
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let arrived = String::from_utf8(got)
+        .unwrap()
+        .matches("uatu: warning: ")
+        .count();
+    assert!(arrived < WARNINGS, "{arrived} arrived");
+}
+
+#[test]
 fn messages_come_through_again_once_a_stuck_stderr_is_read() {
     let env = TestEnv::new();
     env.run_ok(&["run", "--", "true"]);
