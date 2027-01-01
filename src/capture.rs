@@ -6,15 +6,20 @@
 //! plus the last `tail_bytes` in an in-memory ring written at run end, with a
 //! truncation marker recording the omitted byte count. Capture write errors
 //! degrade that stream only (mid-run I/O failure).
+//!
+//! If the stream's `give_up_at` is set and passes, the rest of the queue is
+//! only counted. What was captured before is stored as usual, and the reason
+//! says how many bytes are missing after it.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use crate::db::CaptureMeta;
 use crate::redact::{LINE_BUF_CAP, LineAssembler, Redactor};
@@ -188,13 +193,15 @@ impl Sink {
 }
 
 /// Spawn the capture thread for one stream. `rx` receives raw chunks from the
-/// pump. The returned metadata leaves `bytes_total` at 0: only the pump's
-/// owner knows the raw byte count.
+/// pump. `give_up_at` may be set once the pump has ended, to bound the wait
+/// for the backlog. The returned metadata leaves `bytes_total` at 0: only the
+/// pump's owner knows the raw byte count.
 pub fn spawn_capture(
     keep: Keep,
     path: PathBuf,
     redactor: Arc<Redactor>,
     rx: Receiver<Vec<u8>>,
+    give_up_at: Arc<OnceLock<Instant>>,
 ) -> std::io::Result<JoinHandle<CaptureMeta>> {
     crate::worker::spawn("uatu-capture", move || {
         let mut sink = Sink::open(keep, path);
@@ -206,11 +213,30 @@ pub fn spawn_capture(
             }
             sink.accept(&red);
         };
+        let mut skipped = 0;
         for chunk in rx {
-            asm.push(&chunk, &mut emit);
+            if give_up_at.get().is_some_and(|at| Instant::now() >= *at) {
+                skipped += chunk.len() as u64;
+            } else {
+                asm.push(&chunk, &mut emit);
+            }
         }
-        asm.finish(&mut emit);
-        sink.finalize()
+        if skipped == 0 {
+            asm.finish(&mut emit);
+        } else {
+            // Half a line is not stored: redaction works on whole lines.
+            asm.finish(&mut |partial, _| skipped += partial.len() as u64);
+        }
+        let mut meta = sink.finalize();
+        if skipped > 0 {
+            meta.bytes_omitted += skipped;
+            meta.reason.get_or_insert_with(|| {
+                format!(
+                    "a detached child kept writing and capture was behind; the stored output stops {skipped} bytes before the end"
+                )
+            });
+        }
+        meta
     })
 }
 
@@ -227,7 +253,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stdout.log");
         let (tx, rx) = mpsc::channel();
-        let task = spawn_capture(keep, path.clone(), Arc::new(redactor), rx).unwrap();
+        let no_limit = Arc::default();
+        let task = spawn_capture(keep, path.clone(), Arc::new(redactor), rx, no_limit).unwrap();
         for c in chunks {
             tx.send(c).unwrap();
         }
@@ -274,6 +301,61 @@ mod tests {
     }
 
     #[test]
+    fn given_up_backlog_is_counted_after_what_was_captured() {
+        // The last captured line is cut in the middle of a secret. In capped
+        // mode the head takes the first line, and the ring keeps "third\n".
+        let chunks = ["first\nsecond\nthird\nx token", "123\n", "last\n"];
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        let marker = "\n--- uatu: 7 bytes omitted (capped capture) ---\n";
+        for (keep, content, stored) in [
+            (Keep::Full, "first\nsecond\nthird\n".to_string(), 19),
+            (capped(6, 6), format!("first\n{marker}third\n"), 12),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stdout.log");
+            let (tx, rx) = mpsc::channel();
+            let give_up_at = Arc::new(OnceLock::new());
+            let redactor = Redactor::new(&["token123".into()], &[], &[]).unwrap();
+            let limit = Arc::clone(&give_up_at);
+            let task = spawn_capture(keep, path.clone(), Arc::new(redactor), rx, limit).unwrap();
+            tx.send(chunks[0].into()).unwrap();
+            // Once a line is stored, the worker has taken the first chunk.
+            while std::fs::read(&path).map_or(0, |content| content.len()) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            give_up_at.set(Instant::now()).unwrap();
+            for chunk in &chunks[1..] {
+                tx.send((*chunk).into()).unwrap();
+            }
+            drop(tx);
+            let meta = task.join().unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(meta.bytes_stored, stored);
+            assert_eq!(meta.bytes_omitted, total as u64 - stored);
+            let reason = meta.reason.unwrap();
+            assert!(
+                reason.ends_with("stops 16 bytes before the end"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn giving_up_keeps_an_earlier_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing-dir").join("stdout.log");
+        let (tx, rx) = mpsc::channel();
+        let limit = Arc::new(OnceLock::from(Instant::now()));
+        let redactor = Arc::new(Redactor::empty());
+        let task = spawn_capture(Keep::Full, path, redactor, rx, limit).unwrap();
+        tx.send(b"hello\n".to_vec()).unwrap();
+        drop(tx);
+        let meta = task.join().unwrap();
+        assert!(meta.reason.unwrap().contains("cannot open capture file"));
+        assert_eq!((meta.bytes_stored, meta.bytes_omitted), (0, 6));
+    }
+
+    #[test]
     fn redaction_applied_before_disk() {
         let red = Redactor::new(&["token123".into()], &[], &[]).unwrap();
         let (_meta, path, _d) =
@@ -297,7 +379,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("missing-dir").join("stdout.log");
         let (tx, rx) = mpsc::channel();
-        let task = spawn_capture(capped(10, 10), path, Arc::new(Redactor::empty()), rx).unwrap();
+        let redactor = Arc::new(Redactor::empty());
+        let task = spawn_capture(capped(10, 10), path, redactor, rx, Arc::default()).unwrap();
         tx.send(b"hello\n".to_vec()).unwrap();
         drop(tx);
         let meta = task.join().unwrap();
@@ -316,6 +399,7 @@ mod tests {
                 PathBuf::from("/dev/full"),
                 Arc::new(Redactor::empty()),
                 rx,
+                Arc::default(),
             )
             .unwrap();
             for i in 0..5 {
