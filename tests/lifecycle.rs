@@ -700,11 +700,20 @@ fn output_within_the_drain_grace_is_still_passed_through() {
     assert_eq!(env.latest_run()["detached_children"], false);
 }
 
-/// Run `cmd`, close the reader of its stdout (or stderr) after the first line,
-/// and return the `shell_code`.
-fn exit_after_reader_closes(mut cmd: Command, stderr: bool) -> i32 {
+/// Run `cmd` with its stdout (or stderr) on a pipe, close the reader after the
+/// first line, and return the `shell_code`.
+fn exit_after_reader_closes(cmd: Command, stderr: bool) -> i32 {
+    let (reader, writer) = std::io::pipe().unwrap();
+    exit_after_closing(reader, writer.into(), cmd, stderr)
+}
+
+fn exit_after_closing(
+    mut reader: impl Read,
+    writer: OwnedFd,
+    mut cmd: Command,
+    stderr: bool,
+) -> i32 {
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let (mut reader, writer) = std::io::pipe().unwrap();
     if stderr {
         cmd.stderr(writer);
     } else {
@@ -750,21 +759,35 @@ fn shell_code(status: std::process::ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap())
 }
 
+/// Wait until poll reports `event` for `fd`.
+fn wait_for_event(fd: &impl AsRawFd, event: i16) {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    while poll.revents & event == 0 {
+        assert!(unsafe { libc::poll(&mut poll, 1, 10) } >= 0);
+    }
+}
+
+/// Two connected sockets. A write to one whose peer is closed only returns an
+/// error, without SIGPIPE.
+fn seqpacket_pair() -> (std::fs::File, OwnedFd) {
+    let mut fds = [0; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    let made = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
+    assert_eq!(made, 0);
+    let [reader, writer] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    (reader.into(), writer)
+}
+
 #[test]
 fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
-    let no_reader = |socket: bool| -> OwnedFd {
-        let writer: OwnedFd = if socket {
-            std::os::unix::net::UnixStream::pair().unwrap().0.into()
-        } else {
-            std::io::pipe().unwrap().1.into()
-        };
+    let no_reader = || {
+        let (_, writer) = std::io::pipe().unwrap();
         // The fork of another test can hold a copy of the reader until its exec.
-        let mut poll = libc::pollfd {
-            fd: writer.as_raw_fd(),
-            events: 0,
-            revents: 0,
-        };
-        while unsafe { libc::poll(&mut poll, 1, 10) } == 0 {}
+        wait_for_event(&writer, libc::POLLERR);
         writer
     };
     for (script, expected) in [
@@ -773,7 +796,7 @@ fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
         // Nothing written, nothing noticed.
         ("exit 5", 5),
     ] {
-        for (stderr, socket) in [(false, false), (false, true), (true, false), (true, true)] {
+        for stderr in [false, true] {
             let script = format!("{}{script}", if stderr { "exec >&2; " } else { "" });
             let env = TestEnv::new();
             let mut bare = Command::new("sh");
@@ -782,9 +805,9 @@ fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
             for mut cmd in [bare, wrapped] {
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
                 if stderr {
-                    cmd.stderr(no_reader(socket));
+                    cmd.stderr(no_reader());
                 } else {
-                    cmd.stdout(no_reader(socket));
+                    cmd.stdout(no_reader());
                 }
                 assert_eq!(shell_code(cmd.status().unwrap()), expected, "{cmd:?}");
             }
@@ -906,18 +929,14 @@ fn stream_that_may_come_back_or_only_returns_errors_is_still_captured() {
     let terminal = unsafe { OwnedFd::from_raw_fd(terminal) };
     drop(master);
 
+    let (_, socket) = seqpacket_pair();
+
     for (stdout, event, warned) in [
         (named_pipe, libc::POLLERR, false),
         (terminal, libc::POLLHUP, true),
+        (socket, libc::POLLHUP, false),
     ] {
-        let mut poll = libc::pollfd {
-            fd: stdout.as_raw_fd(),
-            events: 0,
-            revents: 0,
-        };
-        while poll.revents & event == 0 {
-            assert!(unsafe { libc::poll(&mut poll, 1, 10) } >= 0);
-        }
+        wait_for_event(&stdout, event);
         let env = TestEnv::new();
         let mut cmd = env.cmd(&["run", "--", "sh", "-c", "echo x; exit 5"]);
         let out = cmd.stdout(stdout).stderr(Stdio::piped()).output().unwrap();
@@ -943,6 +962,19 @@ fn job_ends_at_its_first_write_after_the_reader_left_while_it_was_idle() {
     let wrapped = env.cmd(&["run", "--", "sh", "-c", script]);
     for cmd in [bare, wrapped] {
         assert_eq!(exit_after_reader_closes(cmd, false), 128 + libc::SIGPIPE);
+    }
+}
+
+#[test]
+fn job_survives_a_lost_reader_where_bare_cron_would() {
+    let script = "echo line; sleep 0.5; echo more; exit 5";
+    let mut bare = Command::new("sh");
+    bare.args(["-c", script]);
+    let env = TestEnv::new();
+    let wrapped = env.cmd(&["run", "--", "sh", "-c", script]);
+    for cmd in [bare, wrapped] {
+        let (reader, writer) = seqpacket_pair();
+        assert_eq!(exit_after_closing(reader, writer, cmd, false), 5);
     }
 }
 

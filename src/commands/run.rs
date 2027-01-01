@@ -773,10 +773,10 @@ struct StreamCapture {
 }
 
 /// What the child gets as its stdout or stderr: a pipe to the pump. If the
-/// reader of the wrapper's own stream is already gone, it gets that stream
-/// itself, because even its first write must fail like the bare line's.
+/// wrapper's own stream is a pipe whose reader is already gone, it gets that
+/// pipe itself, because even its first write must fail like the bare line's.
 fn job_stdio(dest_fd: i32) -> Stdio {
-    if poll_fd(dest_fd, 0, 0) & reader_gone_event(dest_fd) != 0 {
+    if loses_its_reader_for_good(dest_fd) && poll_fd(dest_fd, 0, 0) & libc::POLLERR != 0 {
         Stdio::inherit()
     } else {
         Stdio::piped()
@@ -889,7 +889,7 @@ fn pump_until_end(
 ) -> PumpEnd {
     let src_fd = input.pipe.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut gone_event = reader_gone_event(dest_fd);
+    let watched = loses_its_reader_for_good(dest_fd).then_some(dest_fd);
     // Once the stop is noticed: how much of what the pipe held is still unread.
     let mut unread_at_stop: Option<usize> = None;
     loop {
@@ -905,13 +905,11 @@ fn pump_until_end(
                 std::io::ErrorKind::WouldBlock if unread_at_stop.is_some() => {
                     return PumpEnd::StillOpen;
                 }
-                std::io::ErrorKind::WouldBlock => {
-                    match wait_for_output(src_fd, dest_fd, &mut gone_event) {
-                        Some(Wake::Look) => continue,
-                        Some(Wake::ReaderGone) => return end_early(input),
-                        None => return PumpEnd::ReadFailed,
-                    }
-                }
+                std::io::ErrorKind::WouldBlock => match wait_for_output(src_fd, watched) {
+                    Some(Wake::Look) => continue,
+                    Some(Wake::ReaderGone) => return end_early(input),
+                    None => return PumpEnd::ReadFailed,
+                },
                 std::io::ErrorKind::Interrupted => continue,
                 _ => return PumpEnd::ReadFailed,
             }
@@ -968,22 +966,18 @@ fn bytes_in_pipe(fd: i32) -> usize {
     n as usize
 }
 
-/// The poll event which says that every later write to `fd` raises SIGPIPE,
-/// or 0 if there is none to rely on. A named pipe can get a new reader, and a
-/// terminal that is gone only returns errors.
-fn reader_gone_event(fd: i32) -> i16 {
+/// Whether `fd` is the write end of an anonymous pipe. Once that reports
+/// POLLERR, its reader is gone and every later write raises SIGPIPE. Nothing
+/// else says so: a named pipe can get a new reader, and a write to a closed
+/// terminal or to some closed sockets only returns an error.
+fn loses_its_reader_for_good(fd: i32) -> bool {
     const PIPEFS_MAGIC: libc::c_long = 0x5049_5045;
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut stat) } != 0 || unsafe { libc::fstatfs(fd, &mut fs) } != 0 {
-        return 0;
+    if unsafe { libc::fstatfs(fd, &mut fs) } != 0 || fs.f_type as libc::c_long != PIPEFS_MAGIC {
+        return false;
     }
-    match stat.st_mode & libc::S_IFMT {
-        libc::S_IFIFO if fs.f_type as libc::c_long == PIPEFS_MAGIC => libc::POLLERR,
-        // POLLERR on a socket can be an error that only the next write gets.
-        libc::S_IFSOCK => libc::POLLHUP,
-        _ => 0,
-    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags & libc::O_ACCMODE != libc::O_RDONLY
 }
 
 /// Poll one descriptor and return what happened: 0 after the timeout, or if
@@ -1005,29 +999,25 @@ enum Wake {
     ReaderGone,
 }
 
-/// Wait until `src_fd` has data or EOF, or `dest_fd` reports `gone_event`, but
-/// at most 100 ms. `None` if they cannot be polled.
-fn wait_for_output(src_fd: i32, dest_fd: i32, gone_event: &mut i16) -> Option<Wake> {
+/// Wait until `src_fd` has data or EOF, or the pipe `watched` has lost its
+/// reader, but at most 100 ms. `None` if they cannot be polled.
+fn wait_for_output(src_fd: i32, watched: Option<i32>) -> Option<Wake> {
     let poll_for = |fd, events| libc::pollfd {
         fd,
         events,
         revents: 0,
     };
     // poll skips a negative descriptor.
-    let watched = if *gone_event == 0 { -1 } else { dest_fd };
-    let mut fds = [poll_for(src_fd, libc::POLLIN), poll_for(watched, 0)];
+    let watched = poll_for(watched.unwrap_or(-1), 0);
+    let mut fds = [poll_for(src_fd, libc::POLLIN), watched];
     let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) };
     if r < 0 {
         let interrupted = std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
         return interrupted.then_some(Wake::Look);
     }
-    let [src, dest] = fds.map(|fd| fd.revents);
-    if dest & *gone_event != 0 && src == 0 {
+    let [src, watched] = fds.map(|fd| fd.revents);
+    if watched & libc::POLLERR != 0 && src == 0 {
         return Some(Wake::ReaderGone);
-    }
-    if dest & !*gone_event != 0 {
-        // It would be reported again at once, and the wait would never sleep.
-        *gone_event = 0;
     }
     Some(Wake::Look)
 }
@@ -1547,14 +1537,10 @@ mod tests {
         }
     }
 
-    /// A pipe or socket to write to whose reader is gone, also for forks of
-    /// other tests.
-    fn without_reader(kind: &str) -> OwnedFd {
-        let dest: OwnedFd = match kind {
-            "pipe" => std::io::pipe().unwrap().1.into(),
-            "socket" => std::os::unix::net::UnixStream::pair().unwrap().0.into(),
-            _ => panic!("{kind}"),
-        };
+    /// The write end of a pipe whose reader is gone, also for forks of other
+    /// tests.
+    fn pipe_without_reader() -> std::io::PipeWriter {
+        let (_, dest) = std::io::pipe().unwrap();
         while poll_fd(dest.as_raw_fd(), 0, 10) == 0 {}
         dest
     }
@@ -1621,7 +1607,7 @@ mod tests {
 
     #[test]
     fn pump_sleeps_while_its_pipe_is_idle() {
-        // The last three always report an event, but none that says that a
+        // The last four always report an event, but none that says that a
         // write would raise SIGPIPE.
         let file = tempfile::tempfile().unwrap();
         let (_open_reader, pipe) = std::io::pipe().unwrap();
@@ -1630,7 +1616,8 @@ mod tests {
             ("pipe", pipe.into()),
             ("named pipe without a reader", named_pipe_without_reader()),
             ("terminal that is gone", terminal_that_is_gone()),
-            ("socket with an error", socket_with_an_error()),
+            ("socket without a reader", socket_without_reader()),
+            ("read end of a pipe", read_end_without_writer()),
         ] {
             let (reader, _writer) = std::io::pipe().unwrap();
             let stop = AtomicBool::new(false);
@@ -1690,33 +1677,31 @@ mod tests {
         terminal
     }
 
-    fn socket_with_an_error() -> OwnedFd {
-        let nobody = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        socket.connect(nobody.local_addr().unwrap()).unwrap();
-        drop(nobody);
-        // Other processes' forks may keep the port open for a moment.
-        while poll_fd(socket.as_raw_fd(), 0, 10) & libc::POLLERR == 0 {
-            let _ = socket.send(b"x");
-        }
+    fn socket_without_reader() -> OwnedFd {
+        let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        while poll_fd(socket.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
         socket.into()
+    }
+
+    fn read_end_without_writer() -> OwnedFd {
+        let (reader, _) = std::io::pipe().unwrap();
+        while poll_fd(reader.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
+        reader.into()
     }
 
     #[test]
     fn pump_without_a_reader_closes_its_pipe_and_captures_what_it_read() {
-        for kind in ["pipe", "socket"] {
-            let (reader, mut writer) = std::io::pipe().unwrap();
-            writer.write_all(OUT).unwrap();
-            let dest = without_reader(kind);
-            let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(true));
-            assert_eq!(pumped.total, OUT.len() as u64, "{kind}");
-            assert_eq!(pumped.captured, OUT, "{kind}");
-            assert!(pumped.lost.is_none(), "{kind}");
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while writer.write(b"x").is_ok() {
-                assert!(Instant::now() < deadline, "{kind}: read end still open");
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(OUT).unwrap();
+        let dest = pipe_without_reader();
+        let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(true));
+        assert_eq!(pumped.total, OUT.len() as u64);
+        assert_eq!(pumped.captured, OUT);
+        assert!(pumped.lost.is_none());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer.write(b"x").is_ok() {
+            assert!(Instant::now() < deadline, "read end still open");
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1727,7 +1712,7 @@ mod tests {
         drop(writer);
         // Until no fork of another test holds the write end either.
         while poll_fd(reader.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
-        let dest = without_reader("pipe");
+        let dest = pipe_without_reader();
         let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(false));
         assert_eq!(pumped.end, PumpEnd::WriteFailed);
         assert_eq!(pumped.captured, OUT);
@@ -1736,10 +1721,8 @@ mod tests {
     #[test]
     fn unread_output_goes_before_a_missing_reader() {
         let (reader, mut writer) = std::io::pipe().unwrap();
-        let dest = without_reader("pipe");
-        let mut gone_event = reader_gone_event(dest.as_raw_fd());
-        let mut wait =
-            || wait_for_output(reader.as_raw_fd(), dest.as_raw_fd(), &mut gone_event).unwrap();
+        let dest = pipe_without_reader();
+        let wait = || wait_for_output(reader.as_raw_fd(), Some(dest.as_raw_fd())).unwrap();
         assert!(matches!(wait(), Wake::ReaderGone));
         writer.write_all(OUT).unwrap();
         assert!(matches!(wait(), Wake::Look));
@@ -1748,7 +1731,7 @@ mod tests {
     #[test]
     fn losing_the_reader_ends_an_idle_pump_and_tells_a_job_from_a_detached_child() {
         let mut job = Command::new("sleep").arg("60").spawn().unwrap();
-        let dests = ["pipe", "socket"].map(without_reader);
+        let dest = pipe_without_reader();
         let stop = AtomicBool::new(false);
         let mut ends = Vec::new();
         std::thread::scope(|s| {
@@ -1757,13 +1740,11 @@ mod tests {
                 std::thread::park_timeout(Duration::from_secs(5));
                 stop.store(true, Ordering::SeqCst);
             });
-            for dest in &dests {
-                for job in [job.id(), NOT_A_CHILD] {
-                    for output in [b"".as_slice(), OUT] {
-                        let (reader, mut writer) = std::io::pipe().unwrap();
-                        writer.write_all(output).unwrap();
-                        ends.push(run_pump_for(job, reader, dest, &stop).end);
-                    }
+            for job in [job.id(), NOT_A_CHILD] {
+                for output in [b"".as_slice(), OUT] {
+                    let (reader, mut writer) = std::io::pipe().unwrap();
+                    writer.write_all(output).unwrap();
+                    ends.push(run_pump_for(job, reader, &dest, &stop).end);
                 }
             }
             assert!(
@@ -1787,8 +1768,7 @@ mod tests {
             PumpEnd::StillOpen,
             PumpEnd::StillOpen,
         ];
-        assert_eq!(ends[..4], expected);
-        assert_eq!(ends[4..], expected);
+        assert_eq!(ends, expected);
     }
 
     #[test]
