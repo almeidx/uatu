@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -27,8 +27,13 @@ use crate::redact::{LINE_BUF_CAP, LineAssembler, Redactor};
 
 #[derive(Clone, Copy)]
 pub enum Keep {
+    /// Everything. The file is not synced: a power loss right after the run can
+    /// still cost its output.
     Full,
-    Capped { head_bytes: u64, tail_bytes: u64 },
+    Capped {
+        head_bytes: u64,
+        tail_bytes: u64,
+    },
 }
 
 struct Ring {
@@ -65,12 +70,26 @@ impl Ring {
             file.write_all(marker.as_bytes())?;
         }
         let (a, b) = self.buf.as_slices();
-        for part in [a, b] {
-            file.write_all(part)?;
-            *stored += part.len() as u64;
-        }
-        Ok(())
+        write_counted(file, a, stored)?;
+        write_counted(file, b, stored)
     }
+}
+
+/// `write_all` that adds what reached the file to `stored`, also when a later
+/// part of `data` fails.
+fn write_counted(file: &mut impl Write, mut data: &[u8], stored: &mut u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                *stored += n as u64;
+                data = &data[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Where the next bytes of a stream that has not degraded go.
@@ -161,7 +180,7 @@ impl Sink {
         }
     }
 
-    /// One redacted line (or fragment) arrives here.
+    /// The redacted lines of one chunk (or a fragment) arrive here.
     fn accept(&mut self, data: &[u8]) {
         let Phase::Storing { file, region } = &mut self.phase else {
             self.omitted += data.len() as u64;
@@ -173,12 +192,14 @@ impl Sink {
             Region::Tail(ring) => return ring.push(data),
         };
         let (head, rest) = data.split_at(to_file);
-        if let Err(e) = file.write_all(head) {
+        let mut written = 0;
+        let result = write_counted(file, head, &mut written);
+        self.stored += written;
+        if let Err(e) = result {
             self.phase = Phase::write_failed(e);
-            self.omitted += data.len() as u64;
+            self.omitted += data.len() as u64 - written;
             return;
         }
-        self.stored += head.len() as u64;
         if let Region::Head {
             remaining,
             tail_bytes,
@@ -208,8 +229,12 @@ impl Sink {
             }
         }
         let reason = match self.phase {
-            Phase::Storing { file, .. } => {
-                let _ = file.sync_data();
+            Phase::Storing { file, region } => {
+                // cron waits for the sync, so the file must be small. The
+                // kernel writes any other file back on its own.
+                if !matches!(region, Region::Everything) {
+                    let _ = file.sync_data();
+                }
                 None
             }
             Phase::Degraded { reason } => Some(reason),
@@ -239,12 +264,8 @@ pub fn spawn_capture(
     crate::worker::spawn("uatu-capture", move || {
         let mut sink = Sink::open(keep, path);
         let mut asm = LineAssembler::new(LINE_BUF_CAP);
-        let mut emit = |line: &[u8], complete: bool| {
-            let mut red = redactor.redact_bytes(line).into_owned();
-            if complete {
-                red.push(b'\n');
-            }
-            sink.accept(&red);
+        let mut emit = |lines: &[u8], _complete: bool| {
+            sink.accept(&redactor.redact_lines(lines));
         };
         let mut skipped = 0;
         for chunk in rx {
@@ -461,6 +482,27 @@ mod tests {
         assert_eq!(meta.bytes_stored, 0);
         assert_eq!(meta.bytes_omitted, 6);
         assert_eq!(meta.path, None);
+    }
+
+    #[test]
+    fn short_and_interrupted_writes_are_continued() {
+        struct Slow(Vec<u8>, bool);
+        impl Write for Slow {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                self.0.write(&data[..data.len().min(3)])
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut file = Slow(Vec::new(), false);
+        let mut stored = 5;
+        write_counted(&mut file, b"abcdefgh", &mut stored).unwrap();
+        assert_eq!((file.0.as_slice(), stored), (&b"abcdefgh"[..], 13));
     }
 
     #[test]

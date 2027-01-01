@@ -1939,6 +1939,7 @@ dependencies = [
  "libc",
  "rand",
  "regex",
+ "regex-syntax",
  "reqwest",
  "rusqlite",
  "serde",
