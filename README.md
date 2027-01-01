@@ -25,12 +25,17 @@ Linux is the only supported platform, on `x86_64` and `aarch64`. On Arch Linux,
 Debian, Ubuntu and the RHEL family, uatu comes from a package repository and
 updates with the rest of the system.
 
+### 1. Add the repository
+
+You only need to do this once. [My other apps](https://almeidx.dev/projects)
+come from the same repository.
+
 ```sh
 # Arch
 curl -fsSL https://pkgs.almeidx.dev/key.asc | sudo pacman-key --add -
 sudo pacman-key --lsign-key E24E5216F8F7623055A806469D332CA71800DFB8
-printf '\n[almeidx]\nServer = https://pkgs.almeidx.dev/arch/$arch\n' | sudo tee -a /etc/pacman.conf
-sudo pacman -Sy uatu
+grep -q '^\[almeidx\]' /etc/pacman.conf ||
+  printf '\n[almeidx]\nServer = https://pkgs.almeidx.dev/arch/$arch\n' | sudo tee -a /etc/pacman.conf
 ```
 
 ```sh
@@ -39,7 +44,6 @@ sudo install -d /etc/apt/keyrings
 sudo curl -fsSL https://pkgs.almeidx.dev/key.asc -o /etc/apt/keyrings/almeidx.asc
 echo "deb [signed-by=/etc/apt/keyrings/almeidx.asc] https://pkgs.almeidx.dev/apt stable main" |
   sudo tee /etc/apt/sources.list.d/almeidx.list
-sudo apt update && sudo apt install uatu
 ```
 
 ```sh
@@ -52,10 +56,26 @@ gpgcheck=1
 repo_gpgcheck=1
 gpgkey=https://pkgs.almeidx.dev/key.asc
 EOF
-sudo dnf install uatu
 ```
 
 The key's fingerprint is `E24E5216F8F7623055A806469D332CA71800DFB8`.
+
+### 2. Install uatu
+
+```sh
+# Arch
+sudo pacman -Syu uatu
+```
+
+```sh
+# Debian, Ubuntu
+sudo apt update && sudo apt install uatu
+```
+
+```sh
+# RHEL, AlmaLinux, Rocky Linux, Fedora
+sudo dnf install uatu
+```
 
 To build from source instead:
 
