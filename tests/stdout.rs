@@ -2,9 +2,10 @@
 
 mod common;
 
-use common::{FakeDiscord, TestEnv};
+use common::{FakeDiscord, TestEnv, set_limit};
 use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -424,6 +425,49 @@ fn work_is_finished_on_an_unwritable_stdout() {
         let template = std::fs::read(&target).unwrap();
         assert_eq!(template, env.run_ok(&["init", "--stdout"]).stdout);
     }
+}
+
+#[test]
+fn a_file_at_its_size_limit_is_reported_like_a_full_disk() {
+    // More than the state directory needs.
+    const LIMIT: u64 = 64 << 20;
+    let env = TestEnv::new();
+    let discord = FakeDiscord::start(vec![]);
+    env.write_config(&format!(
+        "[reporters.discord.one]\nwebhook_url = \"{url}\"\n\
+         [reporters.discord.two]\nwebhook_url = \"{url}\"\n",
+        url = discord.url()
+    ));
+    env.run_ok(&["run", "--name", "job", "--", "true"]);
+
+    let path = env.dir.path().join("stdout");
+    for room in [0, 5] {
+        for mut cmd in [
+            env.cmd(&["history"]),
+            env.cmd_raw(&["--help"]),
+            env.cmd(&["notify", "test"]),
+        ] {
+            let what = format!("{cmd:?} with room for {room} bytes");
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(LIMIT - room)
+                .unwrap();
+            let file = std::fs::OpenOptions::new().append(true).open(&path);
+            unsafe {
+                cmd.pre_exec(|| set_limit(LIMIT, |max| libc::setrlimit(libc::RLIMIT_FSIZE, max)));
+            }
+            assert_eq!(
+                run_with(cmd, file.unwrap()),
+                (
+                    Some(1),
+                    "uatu: error: cannot write to stdout: File too large (os error 27)\n".into()
+                ),
+                "{what}"
+            );
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), LIMIT, "{what}");
+        }
+    }
+    assert_eq!(discord.hit_count(), 4, "both reporters are tested");
 }
 
 #[test]

@@ -88,6 +88,7 @@ enum NotifyCmd {
 }
 
 fn main() -> ExitCode {
+    uatu::util::survive_file_size_limit();
     let result = match Cli::try_parse() {
         Ok(cli) => dispatch(cli.cmd),
         Err(usage) if usage.use_stderr() => usage.exit(),
@@ -108,7 +109,10 @@ fn main() -> ExitCode {
 
 fn dispatch(cmd: Cmd) -> CmdResult {
     match cmd {
-        Cmd::Run(args) => Ok(cmd_run(args)),
+        Cmd::Run(args) => {
+            uatu::util::limit_stderr_waits();
+            Ok(cmd_run(args))
+        }
         Cmd::Flush(args) => cmd_flush(args),
         Cmd::History(args) => cmd_history(args),
         Cmd::Show(args) => cmd_show(args),
