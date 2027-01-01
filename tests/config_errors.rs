@@ -454,6 +454,15 @@ fn nothing_that_needs_redaction_is_stored_under_an_unusable_config() {
                     assert!(run[stream]["path"].is_null(), "{case}");
                 }
             }
+            // A command that does not start leaves an error instead of output.
+            let mut cmd = env.cmd_raw(&["run", "--name", "j", "--data-dir"]);
+            cmd.arg(env.state_dir()).args(flags);
+            cmd.args(["--", "/nonexistent/prog", "--pw=SEKRIT"]);
+            assert_eq!(output_soon(cmd).status.code(), Some(127));
+            let run = env.latest_run();
+            let error = run["start_error"].as_str().expect("a start error");
+            assert!(error.starts_with("cannot start command: "), "{error}");
+            assert!(run["argv"].is_null(), "{run}");
             assert_eq!(
                 files_containing(&env.state_dir(), SECRET),
                 Vec::<std::path::PathBuf>::new(),
