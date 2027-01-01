@@ -1335,8 +1335,8 @@ fn under_unusable_config(env: &TestEnv, config: &str, check: impl Fn()) {
 }
 
 /// `flush` and `prune` refuse: state is left alone (`assert_untouched`), exit
-/// code 1 and one stderr line naming the file.
-fn assert_refused(env: &TestEnv, args: &[&str], assert_untouched: impl Fn()) {
+/// code 1 and one stderr line naming the file, which is returned.
+fn assert_refused(env: &TestEnv, args: &[&str], assert_untouched: impl Fn()) -> String {
     let (code, out, err) = env.run_code(args);
     assert_untouched();
     assert_eq!(code, 1, "{args:?}: {err}");
@@ -1348,6 +1348,7 @@ fn assert_refused(env: &TestEnv, args: &[&str], assert_untouched: impl Fn()) {
         "{args:?}: {err}"
     );
     assert!(!err.contains("sekrit"), "{args:?} quotes the file: {err}");
+    err
 }
 
 fn age_all_runs_40_days(env: &TestEnv) {
@@ -1526,6 +1527,10 @@ fn config_warnings_are_printed_and_stop_neither_inspection_nor_maintenance() {
     for (config, warning) in [
         ("typo_key = true\n", "typo_key"),
         ("[redaction]\nliterals = [1]\n", "[redaction] is invalid"),
+        ("[global]\nkill_grace = 5\n", "[global] is invalid"),
+        ("[log]\nmax_bytes = \"lots\"\n", "[log] is invalid"),
+        ("[notify]\nevents = \"stale\"\n", "[notify] is invalid"),
+        ("[retention]\nmax_agee = \"90d\"\n", "max_agee"),
     ] {
         for args in [
             &["history"][..],
@@ -1962,6 +1967,98 @@ fn flush_and_prune_under_an_unusable_config_create_no_state() {
             assert_eq!(out.status.code(), Some(1), "{args:?}");
         }
     });
+}
+
+/// Invalid values in `[retention]`, and things that are not a table.
+const BAD_RETENTION: [&str; 5] = [
+    "[retention]\nmax_age = \"90d\"\nmax_bytes = \"lots\"\n",
+    "[retention]\nmax_age = \"90\"\n",
+    "[retention]\nmax_age = 90\n",
+    "retention = \"90d\"\n",
+    "[[retention]]\nmax_age = \"90d\"\n",
+];
+
+#[test]
+fn flush_and_prune_under_an_invalid_retention_touch_nothing() {
+    let server = FakeDiscord::start(vec![Behavior::Status(500)]);
+    let reporting = discord_config(&server.url(), r#"["failure"]"#);
+    let env = TestEnv::new();
+    let repaired = format!("[retention]\nmax_age = \"90d\"\n{reporting}");
+    env.write_config(&repaired);
+    env.run_code(&["run", "--name", "old-job", "--", "false"]);
+    assert_eq!(server.hit_count(), 1, "first attempt hit the 500");
+    let run = env.latest_run();
+    age_all_runs_40_days(&env);
+    let sql = env.sql();
+    sql.execute("UPDATE deliveries SET next_attempt_ms = 1", [])
+        .unwrap();
+    let delivery = || -> String {
+        sql.query_row("SELECT state FROM deliveries", [], |r| r.get(0))
+            .unwrap()
+    };
+    let old_run_is_kept = || {
+        let run_id = run["run_id"].as_str().unwrap();
+        env.db().get_run(run_id).unwrap().is_some()
+    };
+
+    for retention in BAD_RETENTION {
+        let fresh = TestEnv::new();
+        for env in [&env, &fresh] {
+            env.write_config(&format!("{retention}{reporting}"));
+        }
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            let err = assert_refused(&env, args, || {
+                assert!(old_run_is_kept(), "{args:?} with {retention}");
+                assert_eq!(delivery(), "queued", "{args:?} with {retention}");
+            });
+            for part in ["config table [retention] is invalid: ", "nothing was done"] {
+                assert!(err.contains(part), "{args:?} with {retention}: {err}");
+            }
+            assert_refused(&fresh, args, || {
+                assert!(!fresh.state_dir().exists(), "{args:?} with {retention}");
+            });
+        }
+    }
+    assert_eq!(server.hit_count(), 1);
+
+    env.write_config(&repaired);
+    env.run_ok(&["prune"]);
+    env.run_ok(&["flush"]);
+    assert!(old_run_is_kept());
+    assert_eq!(delivery(), "delivered");
+    env.write_config(&reporting);
+    env.run_ok(&["prune"]);
+    assert!(!old_run_is_kept(), "the default retention is 30 days");
+}
+
+#[test]
+fn run_and_inspection_go_on_under_an_invalid_retention() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    const WARNING: &str = "config table [retention] is invalid and was ignored: ";
+    for retention in BAD_RETENTION {
+        let server = FakeDiscord::start(vec![]);
+        let env = TestEnv::new();
+        env.run_ok(&["run", "--name", "old-job", "--", "true"]);
+        age_all_runs_40_days(&env);
+        insert_dead_active_run(&env, RUN);
+        let reporting = discord_config(&server.url(), r#"["stale"]"#);
+        env.write_config(&format!("{retention}{reporting}"));
+
+        for args in [&["history"][..], &["show", RUN], &["status"]] {
+            let out = env.run_ok(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(WARNING), "{args:?} with {retention}: {err}");
+        }
+        assert_eq!(server.hit_count(), 0, "the stale alert is queued");
+
+        let job = ["run", "--", "sh", "-c", "echo out; exit 7"];
+        let (code, out, err) = env.run_code(&job);
+        assert_eq!((code, out.as_str()), (7, "out\n"), "{retention}");
+        assert!(err.contains(WARNING), "{retention}: {err}");
+        assert_eq!(server.hit_count(), 1, "`run` delivers what is queued");
+        let runs = env.history_json().as_array().unwrap().len();
+        assert_eq!(runs, 3, "`run` does not prune");
+    }
 }
 
 #[test]

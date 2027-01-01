@@ -1,5 +1,6 @@
 //! `uatu prune`: apply retention now, or preview it with
-//! `--dry-run`. Under an unusable config, whose retention is unknown, both fail.
+//! `--dry-run`. When the configured retention is unknown, because the config is
+//! unusable or its `[retention]` is invalid, both fail.
 
 use crate::commands::{CmdResult, StateArgs};
 use crate::util::{format_bytes, outln};

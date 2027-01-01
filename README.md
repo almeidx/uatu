@@ -189,7 +189,9 @@ By default uatu stores the first 64 KiB and the last 1 MiB of each stream.
 skipped when free space is below `min_free_bytes` (default 100MB).
 
 Runs are kept for 30 days and captured output up to 1 GB, oldest removed
-first. Pruning runs from `uatu flush` or `uatu prune [--dry-run]`.
+first. Pruning runs from `uatu flush` or `uatu prune [--dry-run]`. While a value
+in `[retention]` is invalid, both do nothing and fail, so `flush` does not send
+queued alerts either.
 
 ## Redaction
 

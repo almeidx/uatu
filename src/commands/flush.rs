@@ -1,6 +1,6 @@
 //! `uatu flush`: reconcile stale runs, requeue orphans, retry due
 //! deliveries, prune — all under the advisory flush lock. Under an unusable
-//! config it fails and leaves state alone.
+//! config or an invalid `[retention]` it fails and leaves state alone.
 
 use crate::commands::{CmdResult, StateArgs};
 use crate::report::{self, DeliverCtx, Sender};

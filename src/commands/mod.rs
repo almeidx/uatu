@@ -116,25 +116,27 @@ pub struct Inspected {
 impl StateArgs {
     /// Load config (reporting its problems on stderr) and open state. Unlike
     /// `run`, these commands fail when state is unavailable. They also fail,
-    /// before touching any state, when the config file is unusable: acting on
-    /// the defaults would drop alerts and runs that the file says to keep.
+    /// before touching any state, when the config file is unusable or its
+    /// [retention] table is invalid: acting on the defaults would drop alerts
+    /// and runs that the file says to keep.
     pub fn open(&self) -> Result<Opened, String> {
         self.open_reporting(|problem| warn(problem))
     }
 
     /// [`Self::open`] without repeating config warnings: for a command cron
-    /// runs every few minutes, each stderr line would become mail. An unusable
-    /// config is still an error, because nothing is delivered until it is
-    /// repaired.
+    /// runs every few minutes, each stderr line would become mail. What
+    /// [`Self::open`] refuses is still an error, because nothing is delivered
+    /// until it is repaired.
     pub fn open_quietly(&self) -> Result<Opened, String> {
         self.open_reporting(|_| {})
     }
 
     fn open_reporting(&self, report: impl Fn(&str)) -> Result<Opened, String> {
         let loaded = config::load_runtime(self.config.as_deref());
-        if let Some(e) = &loaded.invalid {
-            // The first line names the file and the position. The others quote
-            // the broken source line, which can hold a webhook URL or password.
+        let invalid_retention = loaded.retention_invalid.as_ref();
+        if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
+            // The first line says what is wrong. Under broken TOML, the others
+            // quote the source line, which can hold a webhook URL or password.
             let problem = e.lines().next().unwrap_or(e);
             let path = loaded.path.unwrap_or_default();
             return Err(format!(
