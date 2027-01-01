@@ -21,6 +21,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 
 use inquire::{Confirm, InquireError, MultiSelect, Password, PasswordDisplayMode, Select, Text};
 
+use crate::util::Stdout;
+
 /// Outcome of an input prompt: a value, a "go back" (Esc), or a "quit the
 /// wizard" (Ctrl-C). I/O failures are carried as `Io`.
 #[derive(Debug)]
@@ -290,9 +292,8 @@ pub struct TermUi;
 
 impl Ui for TermUi {
     fn say(&mut self, line: &str) -> io::Result<()> {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{line}")?;
-        out.flush()
+        writeln!(Stdout, "{line}")?;
+        Stdout.flush()
     }
 
     fn at_eof(&self) -> bool {

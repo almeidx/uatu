@@ -2,7 +2,7 @@
 //! `--dry-run`.
 
 use crate::commands::{CmdResult, StateArgs};
-use crate::util::format_bytes;
+use crate::util::{format_bytes, outln};
 
 #[derive(clap::Args)]
 pub struct PruneArgs {
@@ -35,7 +35,7 @@ pub fn cmd_prune(args: PruneArgs) -> CmdResult {
     } else {
         "pruned"
     };
-    println!(
+    outln!(
         "{verb}: {} aged runs (rows + output), {} runs' output (byte cap), {} freed",
         report.aged_runs.len(),
         report.output_pruned_runs.len(),
@@ -43,7 +43,7 @@ pub fn cmd_prune(args: PruneArgs) -> CmdResult {
     );
     if args.dry_run {
         for id in report.aged_runs.iter().chain(&report.output_pruned_runs) {
-            println!("  {id}");
+            outln!("  {id}");
         }
     }
     Ok(0)
