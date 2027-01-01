@@ -9,9 +9,15 @@ use std::time::{Duration, Instant};
 
 fn discord_config(url: &str, events: &str) -> String {
     format!(
+        "\n[global]\nhost_name = \"test-host-01\"{}",
+        reporter_config(url, events)
+    )
+}
+
+/// [`discord_config`] without a `[global]` table.
+fn reporter_config(url: &str, events: &str) -> String {
+    format!(
         r#"
-[global]
-host_name = "test-host-01"
 [notify]
 events = {events}
 reporters = ["discord.d"]
@@ -1527,7 +1533,7 @@ fn config_warnings_are_printed_and_stop_neither_inspection_nor_maintenance() {
     for (config, warning) in [
         ("typo_key = true\n", "typo_key"),
         ("[redaction]\nliterals = [1]\n", "[redaction] is invalid"),
-        ("[global]\nkill_grace = 5\n", "[global] is invalid"),
+        ("[global]\nkil_grace = 5\n", "kil_grace"),
         ("[log]\nmax_bytes = \"lots\"\n", "[log] is invalid"),
         ("[notify]\nevents = \"stale\"\n", "[notify] is invalid"),
         ("[retention]\nmax_agee = \"90d\"\n", "max_agee"),
@@ -1969,19 +1975,60 @@ fn flush_and_prune_under_an_unusable_config_create_no_state() {
     });
 }
 
-/// Invalid values in `[retention]`, and things that are not a table.
-const BAD_RETENTION: [&str; 5] = [
-    "[retention]\nmax_age = \"90d\"\nmax_bytes = \"lots\"\n",
-    "[retention]\nmax_age = \"90\"\n",
-    "[retention]\nmax_age = 90\n",
-    "retention = \"90d\"\n",
-    "[[retention]]\nmax_age = \"90d\"\n",
+/// Invalid values in `[global]` and `[retention]`, and things that are not a
+/// table, with what uatu says about each.
+const BAD_STATE_TABLES: [(&str, &str); 11] = [
+    (
+        "[retention]\nmax_age = \"90d\"\nmax_bytes = \"sekrit\"\n",
+        "[retention] is invalid: invalid byte size in `max_bytes`",
+    ),
+    (
+        "[retention]\nmax_age = \"90\"\n",
+        "[retention] is invalid: invalid duration in `max_age`",
+    ),
+    (
+        "[retention]\nmax_age = 90\n",
+        "[retention] is invalid: invalid type: integer, expected a string in `max_age`",
+    ),
+    (
+        "retention = \"sekrit\"\n",
+        "[retention] is invalid: invalid type: string, expected struct RetentionCfg",
+    ),
+    (
+        "[[retention]]\nmax_age = \"90d\"\n",
+        "[retention] is invalid: ",
+    ),
+    (
+        "[global]\ndata_dir = [\"sekrit\"]\n",
+        "[global] is invalid: invalid type: sequence, expected a string in `data_dir`",
+    ),
+    (
+        "[global]\ndata_dir = \"/sekrit\"\nkill_grace = \"sekrit\"\n",
+        "[global] is invalid: invalid duration in `kill_grace`",
+    ),
+    (
+        "[global]\ncapture_mode = \"sekrit\"\n",
+        "[global] is invalid: invalid capture mode in `capture_mode`",
+    ),
+    (
+        "global = \"sekrit\"\n",
+        "[global] is invalid: invalid type: string, expected struct GlobalCfg",
+    ),
+    (
+        "[[global]]\ndata_dir = \"/sekrit\"\n",
+        "[global] is invalid: ",
+    ),
+    // One line, also for two problems.
+    (
+        "[retention]\nmax_age = 90\n[global]\nhost_name = 7\n",
+        "[global] is invalid: invalid type: integer, expected a string in `host_name`",
+    ),
 ];
 
 #[test]
-fn flush_and_prune_under_an_invalid_retention_touch_nothing() {
+fn flush_and_prune_under_an_invalid_global_or_retention_touch_nothing() {
     let server = FakeDiscord::start(vec![Behavior::Status(500)]);
-    let reporting = discord_config(&server.url(), r#"["failure"]"#);
+    let reporting = reporter_config(&server.url(), r#"["failure"]"#);
     let env = TestEnv::new();
     let repaired = format!("[retention]\nmax_age = \"90d\"\n{reporting}");
     env.write_config(&repaired);
@@ -2001,21 +2048,21 @@ fn flush_and_prune_under_an_invalid_retention_touch_nothing() {
         env.db().get_run(run_id).unwrap().is_some()
     };
 
-    for retention in BAD_RETENTION {
+    for (bad, explained) in BAD_STATE_TABLES {
         let fresh = TestEnv::new();
         for env in [&env, &fresh] {
-            env.write_config(&format!("{retention}{reporting}"));
+            env.write_config(&format!("{bad}{reporting}"));
         }
         for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
             let err = assert_refused(&env, args, || {
-                assert!(old_run_is_kept(), "{args:?} with {retention}");
-                assert_eq!(delivery(), "queued", "{args:?} with {retention}");
+                assert!(old_run_is_kept(), "{args:?} with {bad}");
+                assert_eq!(delivery(), "queued", "{args:?} with {bad}");
             });
-            for part in ["config table [retention] is invalid: ", "nothing was done"] {
-                assert!(err.contains(part), "{args:?} with {retention}: {err}");
+            for part in [explained, "nothing was done"] {
+                assert!(err.contains(part), "{args:?} with {bad}: {err}");
             }
             assert_refused(&fresh, args, || {
-                assert!(!fresh.state_dir().exists(), "{args:?} with {retention}");
+                assert!(!fresh.state_dir().exists(), "{args:?} with {bad}");
             });
         }
     }
@@ -2031,30 +2078,65 @@ fn flush_and_prune_under_an_invalid_retention_touch_nothing() {
     assert!(!old_run_is_kept(), "the default retention is 30 days");
 }
 
+/// The invalid value takes `data_dir` with it, so the default directory would
+/// be the wrong one.
 #[test]
-fn run_and_inspection_go_on_under_an_invalid_retention() {
+fn flush_and_prune_under_an_invalid_global_leave_the_default_state_alone() {
+    for with_flag in [true, false] {
+        let env = TestEnv::new();
+        let configured = env.dir.path().join("configured");
+        let default = env.dir.path().join("xdg-state/uatu");
+        let config = if with_flag {
+            env.config_path()
+        } else {
+            env.xdg_config_target()
+        };
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let exit_codes_with = |line: &str| {
+            let data_dir = configured.display();
+            let text = format!("[global]\ndata_dir = \"{data_dir}\"\n{line}\n");
+            std::fs::write(&config, text).unwrap();
+            [&["flush"][..], &["prune"], &["prune", "--dry-run"]].map(|args| {
+                let mut cmd = env.cmd_raw(args);
+                if with_flag {
+                    cmd.arg("--config").arg(&config);
+                }
+                cmd.output().unwrap().status.code()
+            })
+        };
+
+        assert_eq!(exit_codes_with("kill_grace = \"soon\""), [Some(1); 3]);
+        assert!(!configured.exists() && !default.exists());
+        // A key that uatu does not know is no reason to refuse.
+        assert_eq!(exit_codes_with("kil_grace = \"soon\""), [Some(0); 3]);
+        assert!(configured.exists() && !default.exists());
+    }
+}
+
+#[test]
+fn run_and_inspection_go_on_under_an_invalid_global_or_retention() {
     const RUN: &str = "STALE0PID11111111111111111";
-    const WARNING: &str = "config table [retention] is invalid and was ignored: ";
-    for retention in BAD_RETENTION {
+    const WARNING: &str = "] is invalid and was ignored: ";
+    for (bad, _) in BAD_STATE_TABLES {
         let server = FakeDiscord::start(vec![]);
         let env = TestEnv::new();
         env.run_ok(&["run", "--name", "old-job", "--", "true"]);
         age_all_runs_40_days(&env);
         insert_dead_active_run(&env, RUN);
-        let reporting = discord_config(&server.url(), r#"["stale"]"#);
-        env.write_config(&format!("{retention}{reporting}"));
+        let reporting = reporter_config(&server.url(), r#"["stale"]"#);
+        env.write_config(&format!("{bad}{reporting}"));
 
         for args in [&["history"][..], &["show", RUN], &["status"]] {
             let out = env.run_ok(args);
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains(WARNING), "{args:?} with {retention}: {err}");
+            assert!(err.contains(WARNING), "{args:?} with {bad}: {err}");
         }
         assert_eq!(server.hit_count(), 0, "the stale alert is queued");
 
         let job = ["run", "--", "sh", "-c", "echo out; exit 7"];
         let (code, out, err) = env.run_code(&job);
-        assert_eq!((code, out.as_str()), (7, "out\n"), "{retention}");
-        assert!(err.contains(WARNING), "{retention}: {err}");
+        assert_eq!((code, out.as_str()), (7, "out\n"), "{bad}");
+        assert!(err.contains(WARNING), "{bad}: {err}");
         assert_eq!(server.hit_count(), 1, "`run` delivers what is queued");
         let runs = env.history_json().as_array().unwrap().len();
         assert_eq!(runs, 3, "`run` does not prune");

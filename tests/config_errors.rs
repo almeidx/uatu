@@ -116,6 +116,10 @@ fn a_refused_config_is_explained_without_quoting_it() {
             ),
             "the rule that hides a webhook URL or SMTP password does not compile",
         ),
+        (
+            "[global]\ndata_dir = [\"SEKRIT\"]\n".to_string(),
+            "invalid type: sequence, expected a string in `data_dir`",
+        ),
         // Looks like the end of a serde message.
         (
             "[retention]\nmax_age = \"3x, expected SEKRIT\"\n".to_string(),
