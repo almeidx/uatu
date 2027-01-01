@@ -373,6 +373,132 @@ fn a_config_flag_that_does_not_name_a_file_holds_nothing_up() {
     );
 }
 
+/// Runs a job with the secret in its command line and in its output, directly
+/// and with `--shell`. Returns what uatu itself says, and the recorded run.
+/// `flags` name the config file, or are empty for the default.
+fn run_secret_jobs(env: &TestEnv, flags: &[&str]) -> [(String, serde_json::Value); 2] {
+    const SCRIPT: &str = "echo SEKRIT; echo SEKRIT >&2; exit 7";
+    [&["--", "sh", "-c", SCRIPT][..], &["--shell", "--", SCRIPT]].map(|job| {
+        let mut cmd = env.cmd_raw(&["run", "--name", "j", "--data-dir"]);
+        cmd.arg(env.state_dir()).args(flags).args(job);
+        let out = output_soon(cmd);
+        let err = text(out.stderr);
+        assert_eq!(out.status.code(), Some(7), "{job:?}: {err}");
+        assert_eq!(text(out.stdout), "SEKRIT\n", "{job:?}: {err}");
+        let said = err.strip_suffix("SEKRIT\n").expect("the job's stderr");
+        let run = env.latest_run();
+        assert_eq!(run["status"], "failure", "{job:?}");
+        assert_eq!(run["exit_code"], 7, "{job:?}");
+        (said.to_string(), run)
+    })
+}
+
+#[test]
+fn nothing_that_needs_redaction_is_stored_under_an_unusable_config() {
+    fn write(path: &Path, text: &[u8]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    const RULES: &[u8] = b"[redaction]\nliterals = [\"SEKRIT\"]\n";
+    let damaged: [(Obstruct, &str); 5] = [
+        (
+            |path| write(path, b"[redaction]\nliterals = [\"SEKRIT\"\n"),
+            "invalid TOML in ",
+        ),
+        (|path| write(path, b"# \xff\n"), "valid UTF-8"),
+        (
+            |path| {
+                write(path, RULES);
+                std::fs::set_permissions(path, PermissionsExt::from_mode(0o000)).unwrap();
+            },
+            "Permission denied",
+        ),
+        (
+            |path| {
+                write(path, RULES);
+                let dir = path.parent().unwrap();
+                std::fs::set_permissions(dir, PermissionsExt::from_mode(0o000)).unwrap();
+            },
+            "Permission denied",
+        ),
+        (|_| (), "No such file"),
+    ];
+    for (damage, reason) in damaged.into_iter().chain(OBSTACLES) {
+        for with_flag in [true, false] {
+            let env = TestEnv::new();
+            let path = env.xdg_config_target();
+            damage(&path);
+            // Root reads the file anyway: there is nothing to check then.
+            if reason == "Permission denied" && std::fs::read(&path).is_ok() {
+                continue;
+            }
+            // Nothing at the default location is no config at all.
+            if reason == "No such file" && !with_flag {
+                continue;
+            }
+            let flags = ["--config", path.to_str().unwrap()];
+            let flags = if with_flag { &flags[..] } else { &[] };
+            for (said, run) in run_secret_jobs(&env, flags) {
+                let case = format!("{reason}, {flags:?}: {said}{run}");
+                assert_eq!(said.lines().count(), 1, "{case}");
+                assert!(said.contains(reason), "{case}");
+                assert!(
+                    said.contains("metadata-only (capture and reporters disabled)"),
+                    "{case}"
+                );
+                for key in ["argv", "shell_cmd"] {
+                    assert!(run[key].is_null(), "{case}");
+                }
+                for stream in ["stdout", "stderr"] {
+                    assert_eq!(run[stream]["bytes_stored"], 0, "{case}");
+                    assert!(run[stream]["path"].is_null(), "{case}");
+                }
+            }
+            assert_eq!(
+                files_containing(&env.state_dir(), SECRET),
+                Vec::<std::path::PathBuf>::new(),
+                "{reason}, {flags:?}"
+            );
+            let log = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
+            assert!(log.contains(reason), "{log}");
+            // The temporary directory must be removable again.
+            let _ =
+                std::fs::set_permissions(path.parent().unwrap(), PermissionsExt::from_mode(0o700));
+        }
+    }
+}
+
+#[test]
+fn output_and_command_line_are_stored_without_a_config_and_with_a_usable_one() {
+    let env = TestEnv::new();
+    let default = env.xdg_config_target();
+    let flag = env.config_path();
+    let flags = ["--config", flag.to_str().unwrap()];
+    let stored = |flags: &[&str], expected: &str| {
+        let [(said, direct), (said_shell, shell)] = run_secret_jobs(&env, flags);
+        assert_eq!(said + &said_shell, "", "{flags:?}");
+        let script = format!("echo {expected}; echo {expected} >&2; exit 7");
+        assert_eq!(direct["argv"], serde_json::json!(["sh", "-c", script]));
+        assert_eq!(shell["shell_cmd"], script);
+        for run in [direct, shell] {
+            for stream in ["stdout", "stderr"] {
+                let path = run[stream]["path"].as_str().expect("captured");
+                let output = std::fs::read_to_string(path).unwrap();
+                assert_eq!(output, format!("{expected}\n"), "{flags:?}");
+            }
+        }
+    };
+
+    stored(&[], SECRET);
+    stored(&["--config", "/dev/null"], SECRET);
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    for path in [&flag, &default] {
+        std::fs::write(path, "[redaction]\nliterals = [\"SEKRIT\"]\n").unwrap();
+    }
+    stored(&flags, "[REDACTED]");
+    stored(&[], "[REDACTED]");
+}
+
 #[test]
 fn dev_null_is_an_empty_config() {
     let env = TestEnv::new();

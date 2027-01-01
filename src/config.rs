@@ -595,7 +595,8 @@ pub struct LoadOutcome {
     pub config: Config,
     /// Non-fatal problems: unknown keys, per-table parse fallbacks, etc.
     pub warnings: Vec<String>,
-    /// Whole-file TOML syntax failure → run local-only with defaults.
+    /// The whole file is unusable → metadata-only mode with defaults, because
+    /// its redaction rules are unknown.
     pub invalid: Option<String>,
     /// The [redaction] table failed to parse → metadata-only mode.
     pub redaction_invalid: Option<String>,
@@ -801,7 +802,7 @@ pub fn default_config_target() -> PathBuf {
 }
 
 /// Lenient runtime load: no file → configless; a file that cannot be read or is
-/// not TOML → local-only; per-table type errors → that table falls back to
+/// not TOML → metadata-only; per-table type errors → that table falls back to
 /// defaults with a warning; unknown keys → warnings.
 pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let mut out = LoadOutcome {
