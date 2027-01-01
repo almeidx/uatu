@@ -312,7 +312,9 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     };
     let mut command = build_command(&args.cmd, mode, &eff);
     if pumps.is_some() {
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command
+            .stdout(job_stdio(libc::STDOUT_FILENO))
+            .stderr(job_stdio(libc::STDERR_FILENO));
     }
     let mut child = match command.spawn() {
         Ok(c) => c,
@@ -335,15 +337,18 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         warn(&note);
         capture = CapturePlan::Disabled(note);
     }
-    let pipes = child.stdout.take().zip(child.stderr.take());
-    let streams = pumps.zip(pipes).map(|((out, err), (stdout, stderr))| {
-        let start = |pump, pipe: OwnedFd, wanted: bool, file: &str| {
+    let stdout_pipe = child.stdout.take().map(OwnedFd::from);
+    let stderr_pipe = child.stderr.take().map(OwnedFd::from);
+    let job = child.id();
+    let streams = pumps.map(|(out, err)| {
+        let start = |pump, pipe, wanted: bool, file: &str| {
             let keep = capture.keep().filter(|_| wanted);
-            start_stream(pump, pipe, keep.map(|k| (k, run_dir.join(file))), &redactor)
+            let keep = keep.map(|k| (k, run_dir.join(file)));
+            start_stream(pump, pipe, job, keep, &redactor)
         };
         (
-            start(out, stdout.into(), eff.capture_stdout, "stdout.log"),
-            start(err, stderr.into(), eff.capture_stderr, "stderr.log"),
+            start(out, stdout_pipe, eff.capture_stdout, "stdout.log"),
+            start(err, stderr_pipe, eff.capture_stderr, "stderr.log"),
         )
     });
 
@@ -375,16 +380,23 @@ pub fn cmd_run(args: RunArgs) -> i32 {
                 std::thread::sleep(Duration::from_millis(10));
             }
             stop.store(true, Ordering::SeqCst);
-            let out_end = out_pump.join();
-            let err_end = err_pump.join();
+            let (out_end, out_lost) = out_pump.join().unwrap_or((PumpEnd::Panicked, None));
+            let (err_end, err_lost) = err_pump.join().unwrap_or((PumpEnd::Panicked, None));
+            for (stream, lost) in [("stdout", out_lost), ("stderr", err_lost)] {
+                if let Some(Lost { bytes, error }) = lost {
+                    let msg = format!("{bytes} bytes of the job's {stream} were lost: {error}");
+                    warn(&msg);
+                    let run_id = ("run_id", serde_json::json!(run_id));
+                    oplog.warn("passthrough_degraded", &msg, &[run_id]);
+                }
+            }
             let out_flooded = bytes_read(&out_capture) - out_at_exit > MOST_LEFT_IN_PIPE;
             let err_flooded = bytes_read(&err_capture) - err_at_exit > MOST_LEFT_IN_PIPE;
-            let out_gives_up = out_flooded && !matches!(out_end, Ok(PumpEnd::Eof));
-            let err_gives_up = err_flooded && !matches!(err_end, Ok(PumpEnd::Eof));
+            let out_gives_up = out_flooded && out_end != PumpEnd::Eof;
+            let err_gives_up = err_flooded && err_end != PumpEnd::Eof;
             let give_up_at = Instant::now() + CAPTURE_BACKLOG_GRACE;
             (
-                matches!(out_end, Ok(PumpEnd::StillOpen))
-                    || matches!(err_end, Ok(PumpEnd::StillOpen)),
+                out_end == PumpEnd::StillOpen || err_end == PumpEnd::StillOpen,
                 join_capture(out_capture, out_gives_up.then_some(give_up_at)),
                 join_capture(err_capture, err_gives_up.then_some(give_up_at)),
             )
@@ -673,21 +685,34 @@ fn classify_exit(status: &ExitStatus, timeout_fired: bool) -> Exit {
 /// Why a pump worker ended.
 #[derive(Debug, PartialEq)]
 enum PumpEnd {
-    /// The reservation was dropped before the child existed.
+    /// The reservation was dropped: there was no pipe to pump.
     NeverStarted,
     /// Every holder of the pipe closed it.
     Eof,
-    /// Told to stop while a detached child still held the pipe.
+    /// The job had exited and a detached child still held the pipe when the
+    /// pump was told to stop or could pass nothing on any more.
     StillOpen,
-    /// The wrapper's own stdout or stderr refused a write (usually: cron
-    /// closed it).
+    /// The wrapper's own stdout or stderr takes nothing any more (usually:
+    /// cron closed it).
     WriteFailed,
     /// The child's pipe could not be polled or read.
     ReadFailed,
+    Panicked,
 }
+
+/// Output of the job that the wrapper's own stdout or stderr did not take.
+#[derive(Debug)]
+struct Lost {
+    bytes: u64,
+    error: std::io::Error,
+}
+
+type PumpWorker = JoinHandle<(PumpEnd, Option<Lost>)>;
 
 struct PumpInput {
     pipe: OwnedFd,
+    /// The child's pid, to tell a detached child from the job itself.
+    job: u32,
     capture_tx: Option<mpsc::Sender<Vec<u8>>>,
     raw_total: Arc<AtomicU64>,
 }
@@ -696,7 +721,7 @@ struct PumpInput {
 /// reservation; dropping the reservation ends the worker.
 struct ReservedPump {
     input: mpsc::Sender<PumpInput>,
-    worker: JoinHandle<PumpEnd>,
+    worker: PumpWorker,
 }
 
 impl ReservedPump {
@@ -705,15 +730,19 @@ impl ReservedPump {
         let stop = Arc::clone(stop);
         let worker = crate::worker::spawn(name, move || match rx.recv() {
             Ok(input) => pump(input, dest_fd, &stop),
-            Err(mpsc::RecvError) => PumpEnd::NeverStarted,
+            Err(mpsc::RecvError) => (PumpEnd::NeverStarted, None),
         })?;
         Ok(Self { input, worker })
     }
 
-    fn start(self, input: PumpInput) -> JoinHandle<PumpEnd> {
-        // A reserved worker only waits for this channel and cannot exit before
-        // receiving its input. Sending transfers descriptor ownership to it.
-        let _ = self.input.send(input);
+    /// Without an input there is nothing to pump, and the worker ends.
+    fn start(self, input: Option<PumpInput>) -> PumpWorker {
+        if let Some(input) = input {
+            // A reserved worker only waits for this channel and cannot exit
+            // before receiving its input. Sending transfers descriptor
+            // ownership to it.
+            let _ = self.input.send(input);
+        }
         self.worker
     }
 
@@ -743,15 +772,27 @@ struct StreamCapture {
     raw_total: Arc<AtomicU64>,
 }
 
+/// What the child gets as its stdout or stderr: a pipe to the pump. If the
+/// wrapper's own stream is a pipe whose reader is already gone, it gets that
+/// pipe itself, because even its first write must fail like the bare line's.
+fn job_stdio(dest_fd: i32) -> Stdio {
+    if loses_its_reader_for_good(dest_fd) && poll_fd(dest_fd, 0, 0) & libc::POLLERR != 0 {
+        Stdio::inherit()
+    } else {
+        Stdio::piped()
+    }
+}
+
 /// Start pumping one child pipe to the wrapper's own fd, capturing a copy to
-/// the given file when `capture` is set.
+/// the given file when `capture` is set. There is no pipe if the child
+/// inherited the stream; its capture is then empty.
 fn start_stream(
     reserved: ReservedPump,
-    pipe: OwnedFd,
+    pipe: Option<OwnedFd>,
+    job: u32,
     capture: Option<(Keep, PathBuf)>,
     redactor: &Arc<Redactor>,
-) -> (JoinHandle<PumpEnd>, Option<StreamCapture>) {
-    set_nonblocking(pipe.as_raw_fd());
+) -> (PumpWorker, Option<StreamCapture>) {
     let raw_total = Arc::new(AtomicU64::new(0));
     let (capture_tx, capture) = match capture {
         Some((keep, path)) => {
@@ -775,11 +816,15 @@ fn start_stream(
         }
         None => (None, None),
     };
-    let handle = reserved.start(PumpInput {
-        pipe,
-        capture_tx,
-        raw_total,
-    });
+    let handle = reserved.start(pipe.map(|pipe| {
+        set_nonblocking(pipe.as_raw_fd());
+        PumpInput {
+            pipe,
+            job,
+            capture_tx,
+            raw_total,
+        }
+    }));
     (handle, capture)
 }
 
@@ -822,15 +867,29 @@ fn set_nonblocking(fd: i32) {
 
 /// Raw passthrough pump: bytes go to the parent fd the moment they
 /// arrive; capture sees a copy via an unbounded channel. Returning closes the
-/// pipe.
+/// pipe, so the job's next write fails with SIGPIPE. That is also how a write
+/// error of the wrapper ends the job. The error itself cannot be passed on,
+/// and a job that ends is noticed, while missing output is not.
 ///
 /// `stop` is set only after the job has exited, so everything the job wrote
 /// is by then read or in the pipe. A pipe is first in, first out: reading as
 /// many bytes as it held after the stop was noticed passes on all of the
 /// job's output, however fast a detached child adds more behind it.
-fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
+fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> (PumpEnd, Option<Lost>) {
+    let mut lost = None;
+    let end = pump_until_end(&input, dest_fd, stop, &mut lost);
+    (end, lost)
+}
+
+fn pump_until_end(
+    input: &PumpInput,
+    dest_fd: i32,
+    stop: &AtomicBool,
+    lost: &mut Option<Lost>,
+) -> PumpEnd {
     let src_fd = input.pipe.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
+    let watched = loses_its_reader_for_good(dest_fd).then_some(dest_fd);
     // Once the stop is noticed: how much of what the pipe held is still unread.
     let mut unread_at_stop: Option<usize> = None;
     loop {
@@ -846,7 +905,11 @@ fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
                 std::io::ErrorKind::WouldBlock if unread_at_stop.is_some() => {
                     return PumpEnd::StillOpen;
                 }
-                std::io::ErrorKind::WouldBlock if wait_readable(src_fd) => continue,
+                std::io::ErrorKind::WouldBlock => match wait_for_output(src_fd, watched) {
+                    Some(Wake::Look) => continue,
+                    Some(Wake::ReaderGone) => return end_early(input),
+                    None => return PumpEnd::ReadFailed,
+                },
                 std::io::ErrorKind::Interrupted => continue,
                 _ => return PumpEnd::ReadFailed,
             }
@@ -854,13 +917,17 @@ fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
         let n = n as usize;
         input.raw_total.fetch_add(n as u64, Ordering::SeqCst);
         // Passthrough first, before any capture work.
-        if !write_all_fd(dest_fd, &buf[..n]) {
-            // Parent pipe gone (cron died): closing our read end
-            // propagates EPIPE to the child like the bare line would.
-            return PumpEnd::WriteFailed;
-        }
+        let refused = pass_on(dest_fd, &buf[..n], stop).err();
         if let Some(tx) = &input.capture_tx {
             let _ = tx.send(buf[..n].to_vec());
+        }
+        if let Some(mut refused) = refused {
+            // Without a reader nobody misses the output.
+            if refused.error.kind() != std::io::ErrorKind::BrokenPipe {
+                refused.bytes += bytes_in_pipe(src_fd) as u64;
+                *lost = Some(refused);
+            }
+            return end_early(input);
         }
         if let Some(unread) = &mut unread_at_stop {
             // Reading on until a byte is newer than the stop, instead of
@@ -873,37 +940,114 @@ fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
     }
 }
 
+/// How a pump ends that can pass nothing on any more. Closing the pipe hides
+/// whether a detached child holds it, so this looks before.
+fn end_early(input: &PumpInput) -> PumpEnd {
+    // In this order: once the job has exited, only others can hold the pipe.
+    if has_exited(input.job) && poll_fd(input.pipe.as_raw_fd(), 0, 0) & libc::POLLHUP == 0 {
+        PumpEnd::StillOpen
+    } else {
+        PumpEnd::WriteFailed
+    }
+}
+
+/// Whether the wrapper's child has exited, whoever notices first. It is not
+/// reaped here; once the supervisor has done that, the call fails.
+fn has_exited(job: u32) -> bool {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let r = unsafe { libc::waitid(libc::P_PID, job, &mut info, options) };
+    r < 0 || unsafe { info.si_pid() } != 0
+}
+
 fn bytes_in_pipe(fd: i32) -> usize {
     let mut n: libc::c_int = 0;
     unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
     n as usize
 }
 
-/// Wait until `fd` has data or EOF, but at most 100 ms. False if it cannot be
-/// polled.
-fn wait_readable(fd: i32) -> bool {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let r = unsafe { libc::poll(&mut pfd, 1, 100) };
-    r >= 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+/// Whether `fd` is the write end of an anonymous pipe. Once that reports
+/// POLLERR, its reader is gone and every later write raises SIGPIPE. Nothing
+/// else says so: a named pipe can get a new reader, and a write to a closed
+/// terminal or to some closed sockets only returns an error.
+fn loses_its_reader_for_good(fd: i32) -> bool {
+    const PIPEFS_MAGIC: libc::c_long = 0x5049_5045;
+    let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut fs) } != 0 || fs.f_type as libc::c_long != PIPEFS_MAGIC {
+        return false;
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    flags & libc::O_ACCMODE != libc::O_RDONLY
 }
 
-fn write_all_fd(fd: i32, mut data: &[u8]) -> bool {
+/// Poll one descriptor and return what happened: 0 after the timeout, or if
+/// it cannot be polled.
+fn poll_fd(fd: i32, events: i16, timeout_ms: i32) -> i16 {
+    let mut pfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    pfd.revents
+}
+
+enum Wake {
+    /// There may be data or EOF to read, or a stop to notice.
+    Look,
+    /// The reader of the wrapper's own stream is gone, and nothing is unread.
+    ReaderGone,
+}
+
+/// Wait until `src_fd` has data or EOF, or the pipe `watched` has lost its
+/// reader, but at most 100 ms. `None` if they cannot be polled.
+fn wait_for_output(src_fd: i32, watched: Option<i32>) -> Option<Wake> {
+    let poll_for = |fd, events| libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    // poll skips a negative descriptor.
+    let watched = poll_for(watched.unwrap_or(-1), 0);
+    let mut fds = [poll_for(src_fd, libc::POLLIN), watched];
+    let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, 100) };
+    if r < 0 {
+        let interrupted = std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+        return interrupted.then_some(Wake::Look);
+    }
+    let [src, watched] = fds.map(|fd| fd.revents);
+    if watched & libc::POLLERR != 0 && src == 0 {
+        return Some(Wake::ReaderGone);
+    }
+    Some(Wake::Look)
+}
+
+/// Write `data` to the wrapper's own stream, or return what it did not take.
+fn pass_on(fd: i32, mut data: &[u8], stop: &AtomicBool) -> Result<(), Lost> {
     while !data.is_empty() {
         let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
+        if n >= 0 {
+            data = &data[n as usize..];
+            continue;
+        }
+        let mut error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            // A full non-blocking stream. The wait also ends when its reader
+            // goes away, and the next write then says so.
+            std::io::ErrorKind::WouldBlock if !stop.load(Ordering::SeqCst) => {
+                poll_fd(fd, libc::POLLOUT, 100);
                 continue;
             }
-            return false;
+            std::io::ErrorKind::WouldBlock => {
+                error = std::io::Error::other("nobody read them in time");
+            }
+            _ => {}
         }
-        data = &data[n as usize..];
+        let bytes = data.len() as u64;
+        return Err(Lost { bytes, error });
     }
-    true
+    Ok(())
 }
 
 /// One run that has a state directory to be recorded in: what its
@@ -1353,16 +1497,58 @@ mod tests {
         dest: &impl AsRawFd,
         stop: &AtomicBool,
     ) -> (PumpEnd, u64) {
+        let pumped = run_pump_for(NOT_A_CHILD, pipe, dest, stop);
+        assert!(pumped.lost.is_none(), "{:?}", pumped.lost);
+        (pumped.end, pumped.total)
+    }
+
+    /// Stands for a job that has exited and was reaped.
+    const NOT_A_CHILD: u32 = 1;
+
+    struct Pumped {
+        end: PumpEnd,
+        lost: Option<Lost>,
+        total: u64,
+        captured: Vec<u8>,
+    }
+
+    fn run_pump_for(
+        job: u32,
+        pipe: impl Into<OwnedFd>,
+        dest: &impl AsRawFd,
+        stop: &AtomicBool,
+    ) -> Pumped {
         let pipe = pipe.into();
         set_nonblocking(pipe.as_raw_fd());
         let raw_total = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel();
         let input = PumpInput {
             pipe,
-            capture_tx: None,
+            job,
+            capture_tx: Some(tx),
             raw_total: Arc::clone(&raw_total),
         };
-        let end = pump(input, dest.as_raw_fd(), stop);
-        (end, raw_total.load(Ordering::SeqCst))
+        let (end, lost) = pump(input, dest.as_raw_fd(), stop);
+        Pumped {
+            end,
+            lost,
+            total: raw_total.load(Ordering::SeqCst),
+            captured: rx.iter().flatten().collect(),
+        }
+    }
+
+    /// The write end of a pipe whose reader is gone, also for forks of other
+    /// tests.
+    fn pipe_without_reader() -> std::io::PipeWriter {
+        let (_, dest) = std::io::pipe().unwrap();
+        while poll_fd(dest.as_raw_fd(), 0, 10) == 0 {}
+        dest
+    }
+
+    fn wait_until_read(writer: &impl AsRawFd) {
+        while bytes_in_pipe(writer.as_raw_fd()) > 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -1421,42 +1607,267 @@ mod tests {
 
     #[test]
     fn pump_sleeps_while_its_pipe_is_idle() {
-        let cpu_time = || {
-            let mut t = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-            assert_eq!(r, 0);
-            Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
-        };
-        let (reader, _writer) = std::io::pipe().unwrap();
-        let dest = tempfile::NamedTempFile::new().unwrap();
-        let stop = AtomicBool::new(false);
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(400));
-                stop.store(true, Ordering::SeqCst);
+        // The last four always report an event, but none that says that a
+        // write would raise SIGPIPE.
+        let file = tempfile::tempfile().unwrap();
+        let (_open_reader, pipe) = std::io::pipe().unwrap();
+        for (name, dest) in [
+            ("file", file.into()),
+            ("pipe", pipe.into()),
+            ("named pipe without a reader", named_pipe_without_reader()),
+            ("terminal that is gone", terminal_that_is_gone()),
+            ("socket without a reader", socket_without_reader()),
+            ("read end of a pipe", read_end_without_writer()),
+        ] {
+            let (reader, _writer) = std::io::pipe().unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(300));
+                    stop.store(true, Ordering::SeqCst);
+                });
+                let before = cpu_time();
+                let end = run_pump(reader, &dest, &stop);
+                assert_eq!(end, (PumpEnd::StillOpen, 0), "{name}");
+                assert!(stop.load(Ordering::SeqCst), "{name}: ended early");
+                let used = cpu_time() - before;
+                assert!(used < Duration::from_millis(20), "{name}: {used:?} of CPU");
             });
-            let before = cpu_time();
-            assert_eq!(run_pump(reader, &dest, &stop), (PumpEnd::StillOpen, 0));
-            let used = cpu_time() - before;
-            assert!(used < Duration::from_millis(20), "used {used:?} of CPU");
-        });
+        }
+    }
+
+    fn cpu_time() -> Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(r, 0);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    fn named_pipe_without_reader() -> OwnedFd {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fifo");
+        let c_path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut both_ends = std::fs::OpenOptions::new();
+        let both_ends = both_ends.read(true).write(true).open(&path).unwrap();
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        drop(both_ends);
+        while poll_fd(writer.as_raw_fd(), 0, 10) & libc::POLLERR == 0 {}
+        writer.into()
+    }
+
+    /// Both sides are closed on exec, unlike with openpty: the child of another
+    /// test would keep the terminal open.
+    fn terminal_that_is_gone() -> OwnedFd {
+        use std::os::fd::FromRawFd;
+        let mut both = std::fs::OpenOptions::new();
+        let master = both.read(true).write(true).open("/dev/ptmx").unwrap();
+        let terminal = unsafe {
+            assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+            libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER, flags)
+        };
+        assert!(terminal >= 0);
+        let terminal = unsafe { OwnedFd::from_raw_fd(terminal) };
+        drop(master);
+        while poll_fd(terminal.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
+        terminal
+    }
+
+    fn socket_without_reader() -> OwnedFd {
+        let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        while poll_fd(socket.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
+        socket.into()
+    }
+
+    fn read_end_without_writer() -> OwnedFd {
+        let (reader, _) = std::io::pipe().unwrap();
+        while poll_fd(reader.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
+        reader.into()
     }
 
     #[test]
-    fn pump_closes_its_pipe_when_the_destination_fails() {
+    fn pump_without_a_reader_closes_its_pipe_and_captures_what_it_read() {
         let (reader, mut writer) = std::io::pipe().unwrap();
         writer.write_all(OUT).unwrap();
-        let mut full = std::fs::OpenOptions::new();
-        let dest = full.write(true).open("/dev/full").unwrap();
-        let (end, total) = run_stopped_pump(reader, &dest);
-        assert_eq!((end, total), (PumpEnd::WriteFailed, OUT.len() as u64));
+        let dest = pipe_without_reader();
+        let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(true));
+        assert_eq!(pumped.total, OUT.len() as u64);
+        assert_eq!(pumped.captured, OUT);
+        assert!(pumped.lost.is_none());
         let deadline = Instant::now() + Duration::from_secs(10);
         while writer.write(b"x").is_ok() {
             assert!(Instant::now() < deadline, "read end still open");
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn job_that_exits_with_its_last_output_unread_is_not_detached() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(OUT).unwrap();
+        drop(writer);
+        // Until no fork of another test holds the write end either.
+        while poll_fd(reader.as_raw_fd(), 0, 10) & libc::POLLHUP == 0 {}
+        let dest = pipe_without_reader();
+        let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(false));
+        assert_eq!(pumped.end, PumpEnd::WriteFailed);
+        assert_eq!(pumped.captured, OUT);
+    }
+
+    #[test]
+    fn unread_output_goes_before_a_missing_reader() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let dest = pipe_without_reader();
+        let wait = || wait_for_output(reader.as_raw_fd(), Some(dest.as_raw_fd())).unwrap();
+        assert!(matches!(wait(), Wake::ReaderGone));
+        writer.write_all(OUT).unwrap();
+        assert!(matches!(wait(), Wake::Look));
+    }
+
+    #[test]
+    fn losing_the_reader_ends_an_idle_pump_and_tells_a_job_from_a_detached_child() {
+        let mut job = Command::new("sleep").arg("60").spawn().unwrap();
+        let dest = pipe_without_reader();
+        let stop = AtomicBool::new(false);
+        let mut ends = Vec::new();
+        std::thread::scope(|s| {
+            // Only for a pump that does not end by itself.
+            let watchdog = s.spawn(|| {
+                std::thread::park_timeout(Duration::from_secs(5));
+                stop.store(true, Ordering::SeqCst);
+            });
+            for job in [job.id(), NOT_A_CHILD] {
+                for output in [b"".as_slice(), OUT] {
+                    let (reader, mut writer) = std::io::pipe().unwrap();
+                    writer.write_all(output).unwrap();
+                    ends.push(run_pump_for(job, reader, &dest, &stop).end);
+                }
+            }
+            assert!(
+                !stop.load(Ordering::SeqCst),
+                "waited for the stop: {ends:?}"
+            );
+            watchdog.thread().unpark();
+        });
+        // A job that exited, before and after it is reaped.
+        job.kill().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_exited(job.id()) {
+            assert!(Instant::now() < deadline, "the zombie was not noticed");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        job.wait().unwrap();
+        assert!(has_exited(job.id()));
+        let expected = [
+            PumpEnd::WriteFailed,
+            PumpEnd::WriteFailed,
+            PumpEnd::StillOpen,
+            PumpEnd::StillOpen,
+        ];
+        assert_eq!(ends, expected);
+    }
+
+    #[test]
+    fn unread_output_is_lost_too_when_a_write_fails() {
+        // A socket holds more than one read buffer.
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let output: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+        writer.write_all(&output).unwrap();
+        let dest = std::fs::File::create("/dev/full").unwrap();
+        let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(true));
+        assert_eq!(pumped.end, PumpEnd::StillOpen);
+        let lost = pumped.lost.unwrap();
+        assert_eq!(lost.error.raw_os_error(), Some(libc::ENOSPC));
+        assert_eq!(lost.bytes, 100_000);
+        assert!(pumped.total < 100_000, "all in one read");
+        assert_eq!(pumped.captured.len() as u64, pumped.total);
+        assert!(output.starts_with(&pumped.captured));
+    }
+
+    #[test]
+    fn a_reader_that_never_reads_is_given_up_at_the_stop_and_costs_no_cpu() {
+        let (dest_reader, mut dest) = std::io::pipe().unwrap();
+        set_nonblocking(dest.as_raw_fd());
+        while dest.write(&[b'.'; 4096]).is_ok() {}
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(OUT).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let stopper = s.spawn(|| {
+                wait_until_read(&writer);
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::SeqCst);
+                std::thread::park_timeout(Duration::from_secs(5));
+                drop(dest_reader); // ends a pump that ignores the stop
+            });
+            let before = cpu_time();
+            let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &stop);
+            let used = cpu_time() - before;
+            stopper.thread().unpark();
+            assert!(stop.load(Ordering::SeqCst), "gave up early");
+            assert!(used < Duration::from_millis(20), "{used:?} of CPU");
+            assert_eq!(pumped.end, PumpEnd::StillOpen);
+            assert_eq!(pumped.lost.unwrap().bytes, OUT.len() as u64);
+            assert_eq!(pumped.captured, OUT);
+        });
+    }
+
+    #[test]
+    fn a_reader_that_leaves_an_idle_job_later_is_noticed() {
+        let (dest_reader, dest) = std::io::pipe().unwrap();
+        let (reader, _writer) = std::io::pipe().unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let reader_and_watchdog = s.spawn(|| {
+                // Longer than one wait of the pump.
+                std::thread::sleep(Duration::from_millis(250));
+                drop(dest_reader);
+                std::thread::park_timeout(Duration::from_secs(5));
+                stop.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(run_pump(reader, &dest, &stop), (PumpEnd::StillOpen, 0));
+            assert!(!stop.load(Ordering::SeqCst), "only ended by the stop");
+            reader_and_watchdog.thread().unpark();
+        });
+    }
+
+    #[test]
+    fn pump_waits_for_a_full_non_blocking_destination_until_its_reader_leaves() {
+        for reader_leaves in [false, true] {
+            let (mut dest_reader, mut dest) = std::io::pipe().unwrap();
+            set_nonblocking(dest.as_raw_fd());
+            while dest.write(&[b'.'; 4096]).is_ok() {}
+            let filled = bytes_in_pipe(dest.as_raw_fd());
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(OUT).unwrap();
+            let watcher = std::thread::spawn(move || {
+                // The pump has its chunk and can only wait for the reader now.
+                wait_until_read(&writer);
+                std::thread::sleep(Duration::from_millis(50));
+                let mut output = Vec::new();
+                if !reader_leaves {
+                    drop(writer);
+                    let all = (filled + OUT.len()) as u64;
+                    let mut reader = std::io::Read::take(&mut dest_reader, all);
+                    std::io::Read::read_to_end(&mut reader, &mut output).unwrap();
+                }
+                output
+            });
+            let pumped = run_pump_for(NOT_A_CHILD, reader, &dest, &AtomicBool::new(false));
+            drop(dest); // ends the reader if something is missing
+            let output = watcher.join().unwrap();
+            assert!(pumped.lost.is_none(), "{:?}", pumped.lost);
+            assert_eq!(pumped.captured, OUT);
+            if reader_leaves {
+                assert_ne!(pumped.end, PumpEnd::Eof);
+            } else {
+                assert_eq!(pumped.end, PumpEnd::Eof);
+                assert!(output.ends_with(OUT));
+            }
         }
     }
 

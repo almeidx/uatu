@@ -4,8 +4,9 @@
 mod common;
 
 use common::{FakeDiscord, TestEnv};
-use std::io::Read;
-use std::os::unix::process::ExitStatusExt;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -632,11 +633,11 @@ fn detached_writer_whose_reader_closes_does_not_hold_the_run() {
     assert_eq!(child.wait().unwrap().code(), Some(3));
 
     let run = env.latest_run();
+    assert_eq!(run["detached_children"], true);
     let stdout = &run["stdout"];
     let bytes = |field: &str| stdout[field].as_u64().unwrap();
-    // One read that the closed reader refused is only in the total.
-    let refused = bytes("bytes_total") - bytes("bytes_stored") - bytes("bytes_omitted");
-    assert!(refused <= 64 * 1024, "{stdout}");
+    let accounted = bytes("bytes_stored") + bytes("bytes_omitted");
+    assert_eq!(bytes("bytes_total"), accounted, "{stdout}");
     let reason = stdout["reason"].as_str().unwrap();
     assert!(reason.contains("a detached child"), "{reason}");
 }
@@ -699,11 +700,20 @@ fn output_within_the_drain_grace_is_still_passed_through() {
     assert_eq!(env.latest_run()["detached_children"], false);
 }
 
-/// Run `cmd`, close the reader of its stdout (or stderr) after the first line,
-/// and return the exit code as a shell reports it (128+N for signal N).
-fn exit_after_reader_closes(mut cmd: Command, stderr: bool) -> i32 {
+/// Run `cmd` with its stdout (or stderr) on a pipe, close the reader after the
+/// first line, and return the `shell_code`.
+fn exit_after_reader_closes(cmd: Command, stderr: bool) -> i32 {
+    let (reader, writer) = std::io::pipe().unwrap();
+    exit_after_closing(reader, writer.into(), cmd, stderr)
+}
+
+fn exit_after_closing(
+    mut reader: impl Read,
+    writer: OwnedFd,
+    mut cmd: Command,
+    stderr: bool,
+) -> i32 {
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let (mut reader, writer) = std::io::pipe().unwrap();
     if stderr {
         cmd.stderr(writer);
     } else {
@@ -715,10 +725,7 @@ fn exit_after_reader_closes(mut cmd: Command, stderr: bool) -> i32 {
     reader.read_exact(&mut line).unwrap();
     assert_eq!(&line, b"line\n");
     drop(reader);
-    let status = child.wait().unwrap();
-    status
-        .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap())
+    shell_code(child.wait().unwrap())
 }
 
 #[test]
@@ -741,6 +748,328 @@ fn closed_output_reader_ends_the_job_like_bare_cron_and_is_not_detached() {
             let code = exit_after_reader_closes(wrapped, stderr);
             assert_eq!(code, expected, "wrapped: {script}");
             assert_eq!(env.latest_run()["detached_children"], false, "{script}");
+        }
+    }
+}
+
+/// The exit code as a shell reports it (128+N for signal N).
+fn shell_code(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap())
+}
+
+/// Wait until poll reports `event` for `fd`.
+fn wait_for_event(fd: &impl AsRawFd, event: i16) {
+    let mut poll = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: 0,
+        revents: 0,
+    };
+    while poll.revents & event == 0 {
+        assert!(unsafe { libc::poll(&mut poll, 1, 10) } >= 0);
+    }
+}
+
+/// Two connected sockets. A write to one whose peer is closed only returns an
+/// error, without SIGPIPE.
+fn seqpacket_pair() -> (std::fs::File, OwnedFd) {
+    let mut fds = [0; 2];
+    let kind = libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC;
+    let made = unsafe { libc::socketpair(libc::AF_UNIX, kind, 0, fds.as_mut_ptr()) };
+    assert_eq!(made, 0);
+    let [reader, writer] = fds.map(|fd| unsafe { OwnedFd::from_raw_fd(fd) });
+    (reader.into(), writer)
+}
+
+#[test]
+fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
+    let no_reader = || {
+        let (_, writer) = std::io::pipe().unwrap();
+        // The fork of another test can hold a copy of the reader until its exec.
+        wait_for_event(&writer, libc::POLLERR);
+        writer
+    };
+    for (script, expected) in [
+        ("echo x; exit 5", 128 + libc::SIGPIPE),
+        ("trap '' PIPE; echo x || exit 7; exit 5", 7),
+        // Nothing written, nothing noticed.
+        ("exit 5", 5),
+    ] {
+        for stderr in [false, true] {
+            let script = format!("{}{script}", if stderr { "exec >&2; " } else { "" });
+            let env = TestEnv::new();
+            let mut bare = Command::new("sh");
+            bare.args(["-c", &script]);
+            let wrapped = env.cmd(&["run", "--", "sh", "-c", &script]);
+            for mut cmd in [bare, wrapped] {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+                if stderr {
+                    cmd.stderr(no_reader());
+                } else {
+                    cmd.stdout(no_reader());
+                }
+                assert_eq!(shell_code(cmd.status().unwrap()), expected, "{cmd:?}");
+            }
+            assert_eq!(env.latest_run()["detached_children"], false, "{script}");
+        }
+    }
+}
+
+/// uatu's warning about lost output, as the only line on its stderr.
+fn assert_one_loss(env: &TestEnv, stderr: &[u8], bytes: &str, stream: &str, error: &str) {
+    assert_eq!(
+        String::from_utf8_lossy(stderr),
+        format!("uatu: warning: {bytes} bytes of the job's {stream} were lost: {error}\n")
+    );
+    let log = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
+    assert_eq!(log.matches("passthrough_degraded").count(), 1, "{log}");
+}
+
+#[test]
+fn output_lost_on_a_full_disk_is_reported_and_a_job_that_goes_on_is_ended() {
+    const FULL: &str = "No space left on device (os error 28)";
+    let run = |script: &str| {
+        let env = TestEnv::new();
+        env.write_config("[global]\nmin_free_bytes = \"0 B\"\ncapture_mode = \"off\"\n");
+        let out = env
+            .cmd(&["run", "--timeout", "5s", "--", "sh", "-c", script])
+            .stdout(std::fs::File::create("/dev/full").unwrap())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        (env, out)
+    };
+    // Its last write is lost: only the warning can tell.
+    let (env, out) = run("echo x; exit 5");
+    assert_eq!(out.status.code(), Some(5));
+    assert_one_loss(&env, &out.stderr, "2", "stdout", FULL);
+    // It never looks at write errors, or never stops writing.
+    for script in ["yes", "while :; do echo x; done"] {
+        let (env, out) = run(script);
+        assert_eq!(out.status.code(), Some(128 + libc::SIGPIPE), "{script}");
+        assert_eq!(env.latest_run()["status"], "failure", "{script}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.ends_with(&format!("were lost: {FULL}\n")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn output_lost_on_stderr_is_reported() {
+    // A datagram socket refuses what does not fit into its buffer, but takes
+    // the warning.
+    let (receiver, stderr) = std::os::unix::net::UnixDatagram::pair().unwrap();
+    let small: libc::c_int = 1;
+    let set = unsafe {
+        libc::setsockopt(
+            stderr.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            (&raw const small).cast(),
+            size_of_val(&small) as u32,
+        )
+    };
+    assert_eq!(set, 0);
+    let env = TestEnv::new();
+    // One write, unlike with head.
+    let script = "dd if=/dev/zero bs=5000 count=1 status=none >&2; exit 5";
+    let mut cmd = env.cmd(&["run", "--", "sh", "-c", script]);
+    let mut child = cmd.stderr(OwnedFd::from(stderr)).spawn().unwrap();
+    // Read along: the small buffer would block uatu.
+    let limit = Some(Duration::from_secs(10));
+    receiver.set_read_timeout(limit).unwrap();
+    let mut output = Vec::new();
+    let mut buf = [0; 5000];
+    while !output.ends_with(b"\n")
+        && let Ok(n) = receiver.recv(&mut buf)
+    {
+        output.extend_from_slice(&buf[..n]);
+    }
+    let _ = receiver.shutdown(std::net::Shutdown::Both); // never blocks uatu
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+    assert_one_loss(
+        &env,
+        &output,
+        "5000",
+        "stderr",
+        "Message too long (os error 90)",
+    );
+}
+
+#[test]
+fn stream_that_may_come_back_or_only_returns_errors_is_still_captured() {
+    let fifo_env = TestEnv::new();
+    let path = fifo_env.dir.path().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut both_ends = std::fs::OpenOptions::new();
+    let both_ends = both_ends.read(true).write(true).open(&path).unwrap();
+    let named_pipe = std::fs::OpenOptions::new().write(true).open(&path);
+    let named_pipe = OwnedFd::from(named_pipe.unwrap());
+    drop(both_ends);
+
+    // Not openpty: its descriptors would leak into the children of other tests.
+    let mut both_sides = std::fs::OpenOptions::new();
+    let both_sides = both_sides.read(true).write(true);
+    let master = both_sides.open("/dev/ptmx").unwrap();
+    let terminal = unsafe {
+        assert_eq!(libc::unlockpt(master.as_raw_fd()), 0);
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        libc::ioctl(master.as_raw_fd(), libc::TIOCGPTPEER, flags)
+    };
+    assert!(terminal >= 0);
+    let terminal = unsafe { OwnedFd::from_raw_fd(terminal) };
+    drop(master);
+
+    let (_, socket) = seqpacket_pair();
+
+    for (stdout, event, warned) in [
+        (named_pipe, libc::POLLERR, false),
+        (terminal, libc::POLLHUP, true),
+        (socket, libc::POLLHUP, false),
+    ] {
+        wait_for_event(&stdout, event);
+        let env = TestEnv::new();
+        let mut cmd = env.cmd(&["run", "--", "sh", "-c", "echo x; exit 5"]);
+        let out = cmd.stdout(stdout).stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(out.status.code(), Some(5));
+        let path = env.latest_run()["stdout"]["path"].clone();
+        let captured = std::fs::read_to_string(path.as_str().unwrap()).unwrap();
+        assert_eq!(captured, "x\n");
+        if warned {
+            let error = "Input/output error (os error 5)";
+            assert_one_loss(&env, &out.stderr, "2", "stdout", error);
+        } else {
+            assert_eq!(out.stderr, b"");
+        }
+    }
+}
+
+#[test]
+fn job_ends_at_its_first_write_after_the_reader_left_while_it_was_idle() {
+    let script = "echo line; sleep 0.5; echo more; exit 5";
+    let mut bare = Command::new("sh");
+    bare.args(["-c", script]);
+    let env = TestEnv::new();
+    let wrapped = env.cmd(&["run", "--", "sh", "-c", script]);
+    for cmd in [bare, wrapped] {
+        assert_eq!(exit_after_reader_closes(cmd, false), 128 + libc::SIGPIPE);
+    }
+}
+
+#[test]
+fn job_survives_a_lost_reader_where_bare_cron_would() {
+    let script = "echo line; sleep 0.5; echo more; exit 5";
+    let mut bare = Command::new("sh");
+    bare.args(["-c", script]);
+    let env = TestEnv::new();
+    let wrapped = env.cmd(&["run", "--", "sh", "-c", script]);
+    for cmd in [bare, wrapped] {
+        let (reader, writer) = seqpacket_pair();
+        assert_eq!(exit_after_closing(reader, writer, cmd, false), 5);
+    }
+}
+
+#[test]
+fn reader_that_never_reads_a_full_non_blocking_pipe_cannot_hold_the_run() {
+    // Both ends of the pipe, which is full and stays open.
+    let full_pipe = || {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(set, 0);
+        while writer.write(&[b'.'; 4096]).is_ok() {}
+        (reader, writer)
+    };
+    let script = "echo > started; while :; do echo line; done";
+    let mut runs = [("2s", 124), ("1h", 128 + libc::SIGTERM)].map(|(timeout, code)| {
+        let env = TestEnv::new();
+        let (reader, writer) = full_pipe();
+        let mut cmd = env.cmd(&["run", "--timeout", timeout, "--", "sh", "-c", script]);
+        cmd.current_dir(env.dir.path()).stdout(writer);
+        let stderr = std::fs::File::create(env.dir.path().join("stderr")).unwrap();
+        (env, reader, cmd.stderr(stderr).spawn().unwrap(), code)
+    });
+    let (env, _, interrupted, _) = &runs[1];
+    let started = env.dir.path().join("started");
+    let has_started = common::wait_until(Duration::from_secs(10), || started.exists());
+    unsafe { libc::kill(interrupted.id() as i32, libc::SIGTERM) };
+    let all_ended = common::wait_until(Duration::from_secs(10), || {
+        runs.iter_mut()
+            .all(|(_, _, child, _)| child.try_wait().unwrap().is_some())
+    });
+    for (_, _, child, _) in &mut runs {
+        let _ = child.kill(); // only one that is still running
+    }
+    assert!(has_started && all_ended, "a run waited for the reader");
+    for (env, _reader, mut child, code) in runs {
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        let total = env.latest_run()["stdout"]["bytes_total"].as_u64().unwrap();
+        assert!(total > 0);
+        let stderr = std::fs::read_to_string(env.dir.path().join("stderr")).unwrap();
+        assert!(
+            stderr.ends_with("were lost: nobody read them in time\n"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn slow_reader_of_a_non_blocking_pipe_gets_all_output() {
+    let env = TestEnv::new();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let set = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+    assert_eq!(set, 0);
+    let mut cmd = env.cmd(&["run", "--", "sh", "-c", "seq 1 50000 && exit 5"]);
+    let mut child = cmd.stdout(writer).spawn().unwrap();
+    drop(cmd); // holds the test's copy of the write end
+    let output = read_slowly(reader, usize::MAX);
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+    let expected: String = (1..=50_000).map(|i| format!("{i}\n")).collect();
+    assert!(output == expected.as_bytes(), "{} bytes", output.len());
+}
+
+#[test]
+fn output_lost_at_the_file_size_limit_is_reported_and_a_job_that_goes_on_is_ended() {
+    const LIMIT: u64 = 8 << 20; // more than the state files need
+    for (script, code) in [
+        ("echo line; exit 5", 5),
+        ("while :; do echo line; done", 128 + libc::SIGPIPE),
+    ] {
+        let env = TestEnv::new();
+        let path = env.dir.path().join("cron.log");
+        let mut dest = std::fs::OpenOptions::new();
+        let dest = dest.create(true).append(true).open(&path).unwrap();
+        dest.set_len(LIMIT - 3).unwrap();
+        let mut cmd = env.cmd(&["run", "--timeout", "10s", "--", "sh", "-c", script]);
+        unsafe {
+            cmd.pre_exec(|| {
+                // Without this the signal would hit uatu itself.
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let limit = libc::rlimit {
+                    rlim_cur: LIMIT,
+                    rlim_max: LIMIT,
+                };
+                match libc::setrlimit(libc::RLIMIT_FSIZE, &limit) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        let out = cmd.stdout(dest).stderr(Stdio::piped()).output().unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        assert!(std::fs::read(&path).unwrap().ends_with(b"\0lin"));
+        if code == 5 {
+            // Only the part of the line that was not written.
+            let error = "File too large (os error 27)";
+            assert_one_loss(&env, &out.stderr, "2", "stdout", error);
         }
     }
 }
