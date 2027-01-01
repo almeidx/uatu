@@ -97,14 +97,8 @@ const CHANGED_SIGNALS: [libc::c_int; 5] = [
     libc::SIGCHLD,
 ];
 
-/// Run `cmd` launched with only the signals in `ignored` ignored, which
-/// survives exec. A wrapper that cannot see its child exit never returns, so
-/// the wait is bounded.
-fn output_with_ignored(
-    mut cmd: std::process::Command,
-    ignored: &[libc::c_int],
-) -> std::process::Output {
-    use std::os::unix::process::CommandExt;
+/// Launch `cmd` with only the signals in `ignored` ignored, which survives exec.
+fn ignore_only(cmd: &mut Command, ignored: &[libc::c_int]) {
     let actions = CHANGED_SIGNALS.map(|sig| {
         let ignore = ignored.contains(&sig);
         (sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL })
@@ -117,6 +111,15 @@ fn output_with_ignored(
             Ok(())
         });
     }
+}
+
+/// Run `cmd` launched with only the signals in `ignored` ignored. A wrapper
+/// that cannot see its child exit never returns, so the wait is bounded.
+fn output_with_ignored(
+    mut cmd: std::process::Command,
+    ignored: &[libc::c_int],
+) -> std::process::Output {
+    ignore_only(&mut cmd, ignored);
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -278,9 +281,11 @@ fn deny_socketpair(cmd: &mut std::process::Command, errno: libc::c_int) {
     }
 }
 
+/// Warned after the job was started without the hook that restores the signals.
+const LOST: &str = "cannot pass an ignored SIGCHLD or SIGPIPE on to the job";
+
 #[test]
 fn job_starts_where_ignored_signals_cannot_be_passed_on() {
-    const LOST: &str = "cannot pass an ignored SIGCHLD or SIGPIPE on to the job";
     for env in recorded_and_passthrough() {
         let not_executable = env.dir.path().join("not-executable");
         std::fs::write(&not_executable, "").unwrap();
@@ -1262,14 +1267,15 @@ fn seqpacket_pair() -> (std::fs::File, OwnedFd) {
     (reader.into(), writer)
 }
 
+fn pipe_without_reader() -> std::io::PipeWriter {
+    let (_, writer) = std::io::pipe().unwrap();
+    // The fork of another test can hold a copy of the reader until its exec.
+    wait_for_event(&writer, libc::POLLERR);
+    writer
+}
+
 #[test]
 fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
-    let no_reader = || {
-        let (_, writer) = std::io::pipe().unwrap();
-        // The fork of another test can hold a copy of the reader until its exec.
-        wait_for_event(&writer, libc::POLLERR);
-        writer
-    };
     for (script, expected) in [
         ("echo x; exit 5", 128 + libc::SIGPIPE),
         ("trap '' PIPE; echo x || exit 7; exit 5", 7),
@@ -1285,15 +1291,44 @@ fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
             for mut cmd in [bare, wrapped] {
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
                 if stderr {
-                    cmd.stderr(no_reader());
+                    cmd.stderr(pipe_without_reader());
                 } else {
-                    cmd.stdout(no_reader());
+                    cmd.stdout(pipe_without_reader());
                 }
                 assert_eq!(shell_code(cmd.status().unwrap()), expected, "{cmd:?}");
             }
             assert_eq!(env.latest_run()["detached_children"], false, "{script}");
         }
     }
+}
+
+#[test]
+fn second_attempt_to_start_the_job_sets_up_the_same_output() {
+    let env = TestEnv::new();
+    let retried = |args: &[&str], stdout: Stdio| {
+        let mut cmd = env.cmd(args);
+        ignore_only(&mut cmd, &[libc::SIGCHLD]);
+        deny_socketpair(&mut cmd, libc::EACCES);
+        let out = cmd.stdout(stdout).stderr(Stdio::piped()).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(LOST), "{err}");
+        (shell_code(out.status), out.stdout, err)
+    };
+
+    let (code, stdout, _) = retried(&["run", "--shell", "--", "echo x; exit 5"], Stdio::piped());
+    assert_eq!((code, &stdout[..]), (5, &b"x\n"[..]));
+    assert_eq!(env.latest_run()["stdout"]["bytes_total"], 2, "captured");
+
+    // The exit code alone could be right by chance: uatu ends a pipe of its own
+    // soon after the start too. So the job names the pipe that it writes to.
+    let writer = pipe_without_reader();
+    let link = format!("/proc/self/fd/{}", writer.as_raw_fd());
+    let pipe = std::fs::read_link(link).unwrap();
+    let script = "pipe=$(readlink /proc/$$/fd/1); echo $pipe >&2; echo x; exit 5";
+    let (code, _, err) = retried(&["run", "--shell", "--", script], writer.into());
+    assert_eq!(code, 128 + libc::SIGPIPE, "{err}");
+    assert!(err.contains(pipe.to_str().unwrap()), "not {pipe:?}: {err}");
+    assert_eq!(env.latest_run()["stdout"]["bytes_total"], 0);
 }
 
 /// uatu's warning about lost output, as the only line on its stderr.
