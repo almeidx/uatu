@@ -321,24 +321,15 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         warn(&note);
         capture = CapturePlan::Disabled(note);
     }
-    let streams = pumps.map(|(out, err)| {
+    let pipes = child.stdout.take().zip(child.stderr.take());
+    let streams = pumps.zip(pipes).map(|((out, err), (stdout, stderr))| {
         let start = |pump, pipe: OwnedFd, wanted: bool, file: &str| {
             let keep = capture.keep().filter(|_| wanted);
             start_stream(pump, pipe, keep.map(|k| (k, run_dir.join(file))), &redactor)
         };
         (
-            start(
-                out,
-                child.stdout.take().expect("stdout piped").into(),
-                eff.capture_stdout,
-                "stdout.log",
-            ),
-            start(
-                err,
-                child.stderr.take().expect("stderr piped").into(),
-                eff.capture_stderr,
-                "stderr.log",
-            ),
+            start(out, stdout.into(), eff.capture_stdout, "stdout.log"),
+            start(err, stderr.into(), eff.capture_stderr, "stderr.log"),
         )
     });
 
@@ -366,10 +357,11 @@ pub fn cmd_run(args: RunArgs) -> i32 {
                 std::thread::sleep(Duration::from_millis(10));
             }
             stop.store(true, Ordering::SeqCst);
-            let out_eof = out_pump.join().unwrap_or(false);
-            let err_eof = err_pump.join().unwrap_or(false);
+            let out_end = out_pump.join();
+            let err_end = err_pump.join();
             (
-                !out_eof || !err_eof,
+                matches!(out_end, Ok(PumpEnd::StillOpen))
+                    || matches!(err_end, Ok(PumpEnd::StillOpen)),
                 join_capture(out_capture),
                 join_capture(err_capture),
             )
@@ -655,7 +647,21 @@ fn classify_exit(status: &ExitStatus, timeout_fired: bool) -> Exit {
     }
 }
 
-type PumpHandle = JoinHandle<bool>;
+/// Why a pump worker ended.
+#[derive(Debug, PartialEq)]
+enum PumpEnd {
+    /// The reservation was dropped before the child existed.
+    NeverStarted,
+    /// Every holder of the pipe closed it.
+    Eof,
+    /// Told to stop while a detached child still held the pipe.
+    StillOpen,
+    /// The wrapper's own stdout or stderr refused a write (usually: cron
+    /// closed it).
+    WriteFailed,
+    /// The child's pipe could not be polled or read.
+    ReadFailed,
+}
 
 struct PumpInput {
     pipe: OwnedFd,
@@ -663,46 +669,49 @@ struct PumpInput {
     raw_total: Arc<AtomicU64>,
 }
 
+/// A pump worker that waits for its pipe. Starting it consumes the
+/// reservation; dropping the reservation ends the worker.
 struct ReservedPump {
-    input: Option<mpsc::Sender<PumpInput>>,
-    handle: Option<PumpHandle>,
+    input: mpsc::Sender<PumpInput>,
+    worker: JoinHandle<PumpEnd>,
 }
 
 impl ReservedPump {
     fn new(name: &'static str, dest_fd: i32, stop: &Arc<AtomicBool>) -> std::io::Result<Self> {
         let (input, rx) = mpsc::channel::<PumpInput>();
         let stop = Arc::clone(stop);
-        let handle = crate::worker::spawn(name, move || match rx.recv() {
-            Ok(input) => pump(input.pipe, dest_fd, input.capture_tx, input.raw_total, stop),
-            Err(_) => true,
+        let worker = crate::worker::spawn(name, move || match rx.recv() {
+            Ok(input) => pump(input, dest_fd, &stop),
+            Err(mpsc::RecvError) => PumpEnd::NeverStarted,
         })?;
-        Ok(Self {
-            input: Some(input),
-            handle: Some(handle),
-        })
+        Ok(Self { input, worker })
     }
 
-    fn start(mut self, input: PumpInput) -> PumpHandle {
+    fn start(self, input: PumpInput) -> JoinHandle<PumpEnd> {
         // A reserved worker only waits for this channel and cannot exit before
         // receiving its input. Sending transfers descriptor ownership to it.
-        let _ = self.input.take().expect("reserved sender").send(input);
-        self.handle.take().expect("reserved worker")
+        let _ = self.input.send(input);
+        self.worker
     }
-}
 
-impl Drop for ReservedPump {
-    fn drop(&mut self) {
-        self.input.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    /// End the worker and wait until it is gone.
+    fn release(self) {
+        drop(self.input);
+        let _ = self.worker.join();
     }
 }
 
 fn reserve_pumps(stop: &Arc<AtomicBool>) -> std::io::Result<(ReservedPump, ReservedPump)> {
     let stdout = ReservedPump::new("uatu-stdout", libc::STDOUT_FILENO, stop)?;
-    let stderr = ReservedPump::new("uatu-stderr", libc::STDERR_FILENO, stop)?;
-    Ok((stdout, stderr))
+    match ReservedPump::new("uatu-stderr", libc::STDERR_FILENO, stop) {
+        Ok(stderr) => Ok((stdout, stderr)),
+        Err(e) => {
+            // The job starts next, probably at a thread limit: give this
+            // worker's slot back first.
+            stdout.release();
+            Err(e)
+        }
+    }
 }
 
 struct StreamCapture {
@@ -717,7 +726,7 @@ fn start_stream(
     pipe: OwnedFd,
     capture: Option<(Keep, PathBuf)>,
     redactor: &Arc<Redactor>,
-) -> (PumpHandle, Option<StreamCapture>) {
+) -> (JoinHandle<PumpEnd>, Option<StreamCapture>) {
     set_nonblocking(pipe.as_raw_fd());
     let raw_total = Arc::new(AtomicU64::new(0));
     let (capture_tx, capture) = match capture {
@@ -769,19 +778,12 @@ fn set_nonblocking(fd: i32) {
 }
 
 /// Raw passthrough pump: bytes go to the parent fd the moment they
-/// arrive; capture sees a copy via an unbounded channel. Returns true on EOF
-/// (false = stopped while a detached child still held the pipe).
-fn pump(
-    pipe: OwnedFd,
-    dest_fd: i32,
-    capture_tx: Option<mpsc::Sender<Vec<u8>>>,
-    raw_total: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-) -> bool {
-    let src_fd = pipe.as_raw_fd();
+/// arrive; capture sees a copy via an unbounded channel. Returning closes the
+/// pipe.
+fn pump(input: PumpInput, dest_fd: i32, stop: &AtomicBool) -> PumpEnd {
+    let src_fd = input.pipe.as_raw_fd();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut eof = false;
-    'outer: loop {
+    loop {
         let mut pfd = libc::pollfd {
             fd: src_fd,
             events: libc::POLLIN,
@@ -793,42 +795,40 @@ fn pump(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            break;
+            return PumpEnd::ReadFailed;
         }
         if r > 0 {
             loop {
                 let n =
                     unsafe { libc::read(src_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n == 0 {
-                    eof = true;
-                    break 'outer;
+                    return PumpEnd::Eof;
                 }
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
                     match err.kind() {
                         std::io::ErrorKind::WouldBlock => break,
                         std::io::ErrorKind::Interrupted => continue,
-                        _ => break 'outer,
+                        _ => return PumpEnd::ReadFailed,
                     }
                 }
                 let n = n as usize;
-                raw_total.fetch_add(n as u64, Ordering::SeqCst);
+                input.raw_total.fetch_add(n as u64, Ordering::SeqCst);
                 // Passthrough first, before any capture work.
                 if !write_all_fd(dest_fd, &buf[..n]) {
                     // Parent pipe gone (cron died): closing our read end
                     // propagates EPIPE to the child like the bare line would.
-                    break 'outer;
+                    return PumpEnd::WriteFailed;
                 }
-                if let Some(tx) = &capture_tx {
+                if let Some(tx) = &input.capture_tx {
                     let _ = tx.send(buf[..n].to_vec());
                 }
             }
         }
         if stop.load(Ordering::SeqCst) {
-            break;
+            return PumpEnd::StillOpen;
         }
     }
-    eof
 }
 
 fn write_all_fd(fd: i32, mut data: &[u8]) -> bool {
@@ -1112,6 +1112,7 @@ impl Observed<'_> {
 mod tests {
     use super::*;
     use crate::db::{DeliveryState, RunRow};
+    use std::io::Write;
 
     const OUT: &[u8] = b"out:\0\xff\n";
     const ERR: &[u8] = b"err:\0\xfe\n";
@@ -1265,6 +1266,83 @@ mod tests {
             let (_dir, _db, run) = run_failure(failure, "interrupt");
             assert_eq!(run.interrupted_by.as_deref(), Some("SIGTERM"));
         }
+    }
+
+    #[test]
+    fn failed_second_reservation_ends_the_first_worker() {
+        crate::worker::FAIL_NAME.with(|name| name.set(Some("uatu-stderr")));
+        // Repeated because a worker that nobody joins may still end in time.
+        for _ in 0..50 {
+            let stop = Arc::new(AtomicBool::new(false));
+            assert!(reserve_pumps(&stop).is_err());
+            assert_eq!(Arc::strong_count(&stop), 1, "worker still running");
+        }
+        crate::worker::FAIL_NAME.with(|name| name.set(None));
+    }
+
+    /// Run one pump, already told to stop, to its end; returns that end and the
+    /// raw byte total. Other tests fork at any time, and a fork holds copies of
+    /// all descriptors until its exec, so no test may rely on this process
+    /// having closed the last copy of a pipe end.
+    fn run_stopped_pump(pipe: impl Into<OwnedFd>, dest: &impl AsRawFd) -> (PumpEnd, u64) {
+        let pipe = pipe.into();
+        set_nonblocking(pipe.as_raw_fd());
+        let raw_total = Arc::new(AtomicU64::new(0));
+        let input = PumpInput {
+            pipe,
+            capture_tx: None,
+            raw_total: Arc::clone(&raw_total),
+        };
+        let end = pump(input, dest.as_raw_fd(), &AtomicBool::new(true));
+        (end, raw_total.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn stopped_pump_passes_on_everything_already_written_before_eof() {
+        // More than one read buffer. A file reads like a pipe whose writers
+        // are gone: data, then EOF.
+        let data: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        let mut source = tempfile::NamedTempFile::new().unwrap();
+        source.write_all(&data).unwrap();
+        let source = source.reopen().unwrap();
+        let dest = tempfile::NamedTempFile::new().unwrap();
+        let (end, total) = run_stopped_pump(source, &dest);
+        assert_eq!((end, total), (PumpEnd::Eof, data.len() as u64));
+        assert!(std::fs::read(dest.path()).unwrap() == data);
+    }
+
+    #[test]
+    fn stopped_pump_reports_a_pipe_that_is_still_open() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(OUT).unwrap();
+        let dest = tempfile::NamedTempFile::new().unwrap();
+        let (end, total) = run_stopped_pump(reader, &dest);
+        assert_eq!((end, total), (PumpEnd::StillOpen, OUT.len() as u64));
+        assert_eq!(std::fs::read(dest.path()).unwrap(), OUT);
+    }
+
+    #[test]
+    fn pump_closes_its_pipe_when_the_destination_fails() {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(OUT).unwrap();
+        let mut full = std::fs::OpenOptions::new();
+        let dest = full.write(true).open("/dev/full").unwrap();
+        let (end, total) = run_stopped_pump(reader, &dest);
+        assert_eq!((end, total), (PumpEnd::WriteFailed, OUT.len() as u64));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while writer.write(b"x").is_ok() {
+            assert!(Instant::now() < deadline, "read end still open");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn pump_reports_a_source_it_cannot_read() {
+        // A directory polls as ready and fails every read with EISDIR.
+        let source = std::fs::File::open("/").unwrap();
+        let dest = tempfile::NamedTempFile::new().unwrap();
+        let (end, total) = run_stopped_pump(source, &dest);
+        assert_eq!((end, total), (PumpEnd::ReadFailed, 0));
     }
 
     #[test]
