@@ -6,6 +6,7 @@
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
 //! and a trailing `B` are accepted as plain bytes).
 
+use std::io::Write;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -13,11 +14,19 @@ use jiff::Timestamp;
 /// Every uatu message on stderr carries this prefix so cron mail can tell
 /// uatu's own diagnostics from the job's output.
 pub fn warn(msg: impl std::fmt::Display) {
-    eprintln!("uatu: warning: {msg}");
+    stderr_line(format_args!("uatu: warning: {msg}"));
 }
 
 pub fn error(msg: impl std::fmt::Display) {
-    eprintln!("uatu: error: {msg}");
+    stderr_line(format_args!("uatu: error: {msg}"));
+}
+
+/// Write one line to stderr, or lose it: `eprintln!` panics when stderr is a
+/// full disk or a pipe without a reader, which would replace the exit code.
+/// A single write, so that a nearly full pipe does not take only the start of
+/// the line and glue the job's next output to it.
+pub fn stderr_line(line: impl std::fmt::Display) {
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
 }
 
 /// Declares a fieldless enum whose variants each have one canonical name

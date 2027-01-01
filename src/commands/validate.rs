@@ -9,7 +9,7 @@ use crate::commands::CmdResult;
 use crate::config::{self, SmtpTls};
 use crate::events::Event;
 use crate::identity;
-use crate::util::format_duration_ms;
+use crate::util::{format_duration_ms, stderr_line};
 
 #[derive(clap::Args)]
 pub struct ValidateArgs {
@@ -28,14 +28,14 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("error: cannot read {}: {e}", path.display());
+            stderr_line(format_args!("error: cannot read {}: {e}", path.display()));
             return Ok(1);
         }
     };
     let doc: toml::Value = match toml::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("error: invalid TOML: {e}");
+            stderr_line(format_args!("error: invalid TOML: {e}"));
             return Ok(1);
         }
     };
