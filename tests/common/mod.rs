@@ -15,6 +15,21 @@ pub fn uatu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_uatu")
 }
 
+/// Lower a resource limit of this process, for `Command::pre_exec`.
+pub fn set_limit(
+    limit: libc::rlim_t,
+    set: impl Fn(*const libc::rlimit) -> libc::c_int,
+) -> std::io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    match set(&limit) {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
 /// Per-test sandbox: state dir, optional config, isolated env.
 pub struct TestEnv {
     pub dir: tempfile::TempDir,

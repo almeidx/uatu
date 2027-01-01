@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+use uatu::commands::CmdResult;
 use uatu::commands::configure::{WizardArgs, cmd_configure};
 use uatu::commands::cron::{CronExampleArgs, cmd_cron_example};
 use uatu::commands::flush::{FlushArgs, cmd_flush};
@@ -17,6 +18,7 @@ use uatu::commands::notify::{NotifyTestArgs, cmd_notify_test};
 use uatu::commands::prune::{PruneArgs, cmd_prune};
 use uatu::commands::run::{RunArgs, cmd_run};
 use uatu::commands::validate::{ValidateArgs, cmd_validate};
+use uatu::util::{finish_stdout, note_stdout};
 
 #[derive(Parser)]
 #[command(
@@ -86,8 +88,31 @@ enum NotifyCmd {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().cmd {
-        Cmd::Run(args) => Ok(cmd_run(args)),
+    uatu::util::survive_file_size_limit();
+    let result = match Cli::try_parse() {
+        Ok(cli) => dispatch(cli.cmd),
+        Err(usage) if usage.use_stderr() => usage.exit(),
+        // Help or version text: `exit` would ignore that it cannot be written.
+        Err(text) => {
+            note_stdout(text.print());
+            Ok(0)
+        }
+    };
+    let code = result
+        .and_then(|code| finish_stdout().map(|()| code))
+        .unwrap_or_else(|e| {
+            uatu::util::error(e);
+            1
+        });
+    ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+fn dispatch(cmd: Cmd) -> CmdResult {
+    match cmd {
+        Cmd::Run(args) => {
+            uatu::util::limit_stderr_waits();
+            Ok(cmd_run(args))
+        }
         Cmd::Flush(args) => cmd_flush(args),
         Cmd::History(args) => cmd_history(args),
         Cmd::Show(args) => cmd_show(args),
@@ -106,10 +131,5 @@ fn main() -> ExitCode {
         Cmd::Notify {
             cmd: NotifyCmd::Test(args),
         } => cmd_notify_test(args),
-    };
-    let code = result.unwrap_or_else(|e| {
-        uatu::util::error(e);
-        1
-    });
-    ExitCode::from(code.clamp(0, 255) as u8)
+    }
 }

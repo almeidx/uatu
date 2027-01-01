@@ -10,6 +10,8 @@
 //!
 //! This command writes config and (only when the user opts in at the end)
 //! sends test notifications. It never opens run state or touches the database.
+//! When stdout fails, it asks nothing more and writes nothing; once the config
+//! is being saved, it finishes.
 
 use std::fmt::Display;
 use std::io;
@@ -26,7 +28,9 @@ use crate::identity::{SLUG_PATTERN, valid_slug};
 use crate::prompt::{self, LinePrompt, PromptError, PromptResult, TermUi, Ui};
 use crate::redact::Redactor;
 use crate::state;
-use crate::util::{parse_bytes, parse_duration, parse_env_assignment, warn};
+use crate::util::{
+    Stdout, outln, parse_bytes, parse_duration, parse_env_assignment, stdout_failure, warn,
+};
 
 #[derive(clap::Args)]
 pub struct WizardArgs {
@@ -69,8 +73,8 @@ pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
             }
             cfg = loaded.config;
         }
-        println!("Editing existing config: {}", target.display());
-        println!("Comments and formatting are normalized on save; a .bak backup is kept.");
+        outln!("Editing existing config: {}", target.display());
+        outln!("Comments and formatting are normalized on save; a .bak backup is kept.");
     }
 
     // Arrow-key TUI when attached to a terminal; line-based reader otherwise
@@ -78,9 +82,7 @@ pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
     let outcome_res = if prompt::stdio_is_tty() {
         run_wizard(&mut cfg, &mut TermUi)
     } else {
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let mut p = LinePrompt::new(stdin.lock(), stdout.lock());
+        let mut p = LinePrompt::new(io::stdin().lock(), Stdout);
         run_wizard(&mut cfg, &mut p)
     };
 
@@ -89,15 +91,21 @@ pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
         // Ctrl-C (Abort) exits the wizard; a stray Cancel that reached the top
         // is treated the same — write nothing.
         Err(PromptError::Abort) | Err(PromptError::Cancel) => {
-            println!("\nCancelled — no changes written.");
+            outln!("\nCancelled — no changes written.");
             return Ok(0);
         }
-        Err(PromptError::Io(e)) => return Err(format!("input error: {e}")),
+        // Nobody can answer a question that is not shown.
+        Err(PromptError::Io(e)) => {
+            return Err(match stdout_failure() {
+                Some(e) => format!("cannot write to stdout: {e}; no changes written"),
+                None => format!("input error: {e}"),
+            });
+        }
     };
 
     let send_test = match outcome {
         Outcome::Quit => {
-            println!("No changes written.");
+            outln!("No changes written.");
             return Ok(0);
         }
         Outcome::Save { send_test } => send_test,
@@ -118,14 +126,14 @@ pub fn cmd_configure(target: Option<PathBuf>) -> CmdResult {
                     bak.display()
                 )
             })?;
-        println!("Backed up previous config to {}", bak.display());
+        outln!("Backed up previous config to {}", bak.display());
     }
     write_config_file(&target, rendered.as_bytes())?;
-    println!("Wrote {}", target.display());
-    println!("Run `uatu config validate` to double-check.");
+    outln!("Wrote {}", target.display());
+    outln!("Run `uatu config validate` to double-check.");
 
     if send_test {
-        println!("Sending test notification(s)...");
+        outln!("Sending test notification(s)...");
         return send_tests(Some(target), None);
     }
     Ok(0)

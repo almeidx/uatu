@@ -1,23 +1,159 @@
 //! Shared leaf helpers: the `uatu:` stderr diagnostics convention, the
 //! `string_enum!` vocabulary macro, duration / byte-size parsing and
-//! formatting, and timestamp helpers.
+//! formatting, timestamp helpers, and command output on stdout.
 //!
 //! Formats: durations accept `ms`, `s`, `m`, `h`, `d`; byte sizes
 //! accept base-2 `KiB`/`MiB`/`GiB` and base-10 `KB`/`MB`/`GB` (bare integers
 //! and a trailing `B` are accepted as plain bytes).
+//!
+//! `main` calls [`survive_file_size_limit`] before anything is written.
 
+use std::io::Write;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use jiff::Timestamp;
 
+/// How long `uatu run` waits, in total, while stderr takes nothing.
+const STDERR_PATIENCE: Duration = Duration::from_millis(500);
+const STDERR_TICK: Duration = Duration::from_millis(10);
+
+struct ImpatientStderr {
+    patience: Duration,
+    /// The thread of a line that was given up. It may still get through.
+    stuck: Option<JoinHandle<()>>,
+}
+
+/// `None`: every line waits for the reader, however long that takes.
+static IMPATIENT_STDERR: Mutex<Option<ImpatientStderr>> = Mutex::new(None);
+
+/// From now on, drop a line rather than wait long for the reader of stderr.
+/// For `uatu run`, where a message must not hold the job.
+pub fn limit_stderr_waits() {
+    if let Ok(mut stderr) = IMPATIENT_STDERR.lock() {
+        *stderr = Some(ImpatientStderr {
+            patience: STDERR_PATIENCE,
+            stuck: None,
+        });
+    }
+}
+
 /// Every uatu message on stderr carries this prefix so cron mail can tell
 /// uatu's own diagnostics from the job's output.
 pub fn warn(msg: impl std::fmt::Display) {
-    eprintln!("uatu: warning: {msg}");
+    stderr_line(format_args!("uatu: warning: {msg}"));
 }
 
 pub fn error(msg: impl std::fmt::Display) {
-    eprintln!("uatu: error: {msg}");
+    stderr_line(format_args!("uatu: error: {msg}"));
+}
+
+/// Write one line to stderr, or lose it: `eprintln!` panics when stderr is a
+/// full disk or a pipe without a reader, which would replace the exit code.
+/// A single write, so that a nearly full pipe does not take only the start of
+/// the line and glue the job's next output to it.
+///
+/// After [`limit_stderr_waits`], the write has its own thread, which is left
+/// behind once `STDERR_PATIENCE` is used up; later lines are dropped until it
+/// gets through. Polling before a direct write is not enough: the job's output
+/// may take the room first, and a terminal or a long line may need more than
+/// there is. `O_NONBLOCK` is no way out either, since the job shares the open
+/// file.
+pub fn stderr_line(line: impl std::fmt::Display) {
+    let line: Arc<str> = format!("{line}\n").into();
+    let Ok(mut stderr) = IMPATIENT_STDERR.lock() else {
+        return;
+    };
+    let Some(ImpatientStderr { patience, stuck }) = &mut *stderr else {
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        return;
+    };
+    if stuck.as_ref().is_some_and(|writer| !writer.is_finished()) {
+        return;
+    }
+    let mut out_of_patience = || {
+        let used_up = patience.is_zero();
+        *patience = patience.saturating_sub(STDERR_TICK);
+        used_up
+    };
+    let (done, written) = mpsc::channel();
+    let writer = crate::worker::spawn("uatu-message", {
+        let line = Arc::clone(&line);
+        move || {
+            let _ = std::io::stderr().write_all(line.as_bytes());
+            let _ = done.send(unsafe { libc::gettid() });
+        }
+    });
+    let Ok(writer) = writer else {
+        // The next best: a pipe that is ready has room for PIPE_BUF bytes.
+        for chunk in line.as_bytes().chunks(libc::PIPE_BUF) {
+            while !stderr_ready() {
+                if out_of_patience() {
+                    return;
+                }
+                std::thread::sleep(STDERR_TICK);
+            }
+            if std::io::stderr().write_all(chunk).is_err() {
+                return;
+            }
+        }
+        return;
+    };
+    let tid = loop {
+        match written.recv_timeout(STDERR_TICK) {
+            // While stderr is ready, only the thread or a disk is slow.
+            Err(RecvTimeoutError::Timeout) if !stderr_ready() && out_of_patience() => {
+                *stuck = Some(writer);
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            written => break written,
+        }
+    };
+    let _ = writer.join();
+    if let Ok(tid) = tid {
+        wait_for_process_slot(tid);
+    }
+}
+
+/// Wait until a joined thread no longer counts as a process of the user or the
+/// cgroup: with one slot left, the job could not start. `join` returns a little
+/// earlier. The kernel gives the slot back before the thread id disappears.
+fn wait_for_process_slot(tid: libc::pid_t) {
+    // At least 50 ms. It normally takes a fraction of one.
+    for _ in 0..1000 {
+        if unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), tid, 0) } != 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// Whether stderr takes output, or reports an error, at this moment.
+fn stderr_ready() -> bool {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDERR_FILENO,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, 0) > 0 }
+}
+
+/// Let a write past the file size limit (`ulimit -f`) fail with EFBIG, like
+/// any other write error. By default SIGXFSZ ends uatu, and the job loses its
+/// wrapper or never starts. A handler, because exec resets it to the default
+/// action for the job; `SIG_IGN` would be passed on. If the signal is ignored
+/// already, the job must inherit that too.
+pub fn survive_file_size_limit() {
+    extern "C" fn fail_the_write(_: libc::c_int) {}
+    unsafe {
+        let handler = fail_the_write as *const () as libc::sighandler_t;
+        if libc::signal(libc::SIGXFSZ, handler) == libc::SIG_IGN {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+    }
 }
 
 /// Declares a fieldless enum whose variants each have one canonical name
@@ -229,9 +365,149 @@ pub fn rfc3339(ms: i64) -> String {
     }
 }
 
+/// The first failed write to stdout. Later output is dropped, so what did
+/// arrive has no gap.
+static STDOUT_FAILURE: std::sync::OnceLock<std::io::Error> = std::sync::OnceLock::new();
+
+/// Stdout for everything but `uatu run`. After a failed write every later one
+/// fails too. [`out!`] ignores that, because a command must finish its work
+/// whatever happens to its output; [`finish_stdout`] reports it at the end.
+pub struct Stdout;
+
+impl Stdout {
+    fn attempt(
+        write: impl FnOnce(&mut std::io::Stdout) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        if stdout_failure().is_none() {
+            note_stdout(write(&mut std::io::stdout()));
+        }
+        stdout_failure().map_or(Ok(()), |e| Err(e.kind().into()))
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        Stdout::attempt(|out| out.write_all(bytes)).map(|()| bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Stdout::attempt(|out| out.flush())
+    }
+}
+
+pub fn stdout_failure() -> Option<&'static std::io::Error> {
+    STDOUT_FAILURE.get()
+}
+
+/// Remember the result of a write to stdout for [`finish_stdout`].
+pub fn note_stdout(written: std::io::Result<()>) {
+    if let Err(e) = written {
+        // Only the first failure counts.
+        let _ = STDOUT_FAILURE.set(e);
+    }
+}
+
+/// Whether the output arrived. A reader that left early (`| head -1`) has what
+/// it wanted, so that is no failure.
+pub fn finish_stdout() -> Result<(), String> {
+    let _ = Stdout.flush();
+    match stdout_failure() {
+        Some(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            Err(format!("cannot write to stdout: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `print!` to [`Stdout`]: the one from std panics when the write fails.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!($crate::util::Stdout, $($arg)*);
+    }};
+}
+pub(crate) use out;
+
+/// `println!` to [`Stdout`], see [`out!`].
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        $crate::util::out!("{}\n", format_args!($($arg)*))
+    };
+}
+pub(crate) use outln;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_writers() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| std::fs::read_to_string(task.unwrap().path().join("comm")).ok())
+            .filter(|name| name == "uatu-message\n")
+            .count()
+    }
+
+    // The tests below run this in a process with a stderr of its own.
+    #[test]
+    fn impatient_stderr_child() {
+        let Ok(mode) = std::env::var("UATU_TEST_STDERR") else {
+            return;
+        };
+        limit_stderr_waits();
+        match mode.as_str() {
+            "slots" => {
+                for _ in 0..300 {
+                    stderr_line("line");
+                    assert_eq!(count_writers(), 0);
+                }
+            }
+            "slow write" => {
+                // Stderr is a file, so it is ready, but the write has to wait.
+                let (held, is_held) = mpsc::channel();
+                let holder = std::thread::spawn(move || {
+                    let _stderr = std::io::stderr().lock();
+                    held.send(()).unwrap();
+                    std::thread::sleep(STDERR_PATIENCE * 3 / 2);
+                });
+                is_held.recv().unwrap();
+                stderr_line("line");
+                assert_eq!(count_writers(), 0);
+                holder.join().unwrap();
+            }
+            _ => panic!("unknown mode"),
+        }
+    }
+
+    fn run_impatient_stderr_child(mode: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stderr");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "util::tests::impatient_stderr_child",
+                "--nocapture",
+            ])
+            .env("UATU_TEST_STDERR", mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::fs::File::create(&path).unwrap())
+            .status()
+            .unwrap();
+        let err = std::fs::read_to_string(&path).unwrap();
+        assert!(status.success(), "{err}");
+        err
+    }
+
+    #[test]
+    fn a_printed_line_leaves_the_last_process_slot_to_the_job() {
+        let err = run_impatient_stderr_child("slots");
+        assert_eq!(err, "line\n".repeat(300));
+    }
+
+    #[test]
+    fn a_slow_write_to_a_ready_stderr_uses_up_no_patience() {
+        assert_eq!(run_impatient_stderr_child("slow write"), "line\n");
+    }
 
     #[test]
     fn durations_parse() {

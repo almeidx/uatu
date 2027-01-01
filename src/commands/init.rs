@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use crate::commands::configure::cmd_configure;
 use crate::commands::{CmdResult, write_config_file};
 use crate::config;
+use crate::util::{out, outln};
 
 #[derive(clap::Args)]
 pub struct InitArgs {
@@ -95,7 +96,7 @@ pub fn cmd_init(args: InitArgs) -> CmdResult {
         return cmd_configure(args.path);
     }
     if args.stdout {
-        print!("{SAMPLE_CONFIG}");
+        out!("{SAMPLE_CONFIG}");
         return Ok(0);
     }
     let target = args.path.unwrap_or_else(config::default_config_target);
@@ -106,8 +107,8 @@ pub fn cmd_init(args: InitArgs) -> CmdResult {
         ));
     }
     write_config_file(&target, SAMPLE_CONFIG.as_bytes())?;
-    println!("wrote {}", target.display());
-    println!("next: edit it, then run `uatu config validate` and `uatu notify test`");
+    outln!("wrote {}", target.display());
+    outln!("next: edit it, then run `uatu config validate` and `uatu notify test`");
     Ok(0)
 }
 

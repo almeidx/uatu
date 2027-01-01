@@ -7,7 +7,9 @@ use serde_json::json;
 use crate::commands::{CmdResult, Opened, StateArgs};
 use crate::db::{CaptureMeta, DeliveryRow, DeliveryState, RunRow, RunStatus};
 use crate::reconcile;
-use crate::util::{ellipsize, error, format_duration_ms, now_ms, rfc3339, warn};
+use crate::util::{
+    ellipsize, error, format_duration_ms, now_ms, out, outln, rfc3339, stderr_line, warn,
+};
 
 #[derive(clap::Args)]
 pub struct HistoryArgs {
@@ -147,7 +149,7 @@ fn delivery_json(d: &DeliveryRow) -> serde_json::Value {
 }
 
 fn print_json(value: &impl serde::Serialize) {
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_default()
     );
@@ -187,15 +189,20 @@ pub fn cmd_history(args: HistoryArgs) -> CmdResult {
         return Ok(0);
     }
     if runs.is_empty() {
-        println!("no runs recorded");
+        outln!("no runs recorded");
         return Ok(0);
     }
-    println!(
+    outln!(
         "{:<26}  {:<24}  {:<12}  {:<20}  {:>10}  {:>6}",
-        "RUN ID", "JOB", "STATUS", "STARTED (UTC)", "DURATION", "EXIT"
+        "RUN ID",
+        "JOB",
+        "STATUS",
+        "STARTED (UTC)",
+        "DURATION",
+        "EXIT"
     );
     for r in &runs {
-        println!(
+        outln!(
             "{:<26}  {:<24}  {:<12}  {:<20}  {:>10}  {:>6}",
             r.run_id,
             ellipsize(&r.job_id, 24),
@@ -212,7 +219,7 @@ pub fn cmd_history(args: HistoryArgs) -> CmdResult {
         .fragmentation_hints(since_ms, FRAGMENTATION_THRESHOLD)
         .unwrap_or_default()
     {
-        println!(
+        outln!(
             "note: {count} distinct inferred job ids share the basename \"{basename}\" in the last {FRAGMENTATION_WINDOW_DAYS} days; \
 jobs with variable arguments should pass --name to keep one history"
         );
@@ -238,7 +245,7 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
                 args.run_id
             ));
             for c in candidates {
-                eprintln!("  {c}");
+                stderr_line(format_args!("  {c}"));
             }
             return Ok(1);
         }
@@ -272,8 +279,8 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
         return Ok(0);
     }
 
-    println!("run:        {}", run.run_id);
-    println!(
+    outln!("run:        {}", run.run_id);
+    outln!(
         "job:        {}{}",
         run.job_id,
         if run.job_id_inferred {
@@ -282,57 +289,57 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
             ""
         }
     );
-    println!("status:     {} ({})", run.status, run.status_detail());
-    println!("mode:       {}", run.mode);
+    outln!("status:     {} ({})", run.status, run.status_detail());
+    outln!("mode:       {}", run.mode);
     if let Some(argv) = &run.argv_json {
-        println!("argv:       {argv}");
+        outln!("argv:       {argv}");
     }
     if let Some(sh) = &run.shell_cmd {
-        println!("shell cmd:  {sh}");
+        outln!("shell cmd:  {sh}");
     }
     if let Some(cwd) = &run.cwd {
-        println!("cwd:        {cwd}");
+        outln!("cwd:        {cwd}");
     }
     if let Some(env) = &run.env_names_json {
-        println!("env names:  {env}");
+        outln!("env names:  {env}");
     }
-    println!("host:       {}", run.host);
+    outln!("host:       {}", run.host);
     if let Some(label) = &run.schedule_label {
-        println!("schedule:   {label}");
+        outln!("schedule:   {label}");
     }
-    println!("started:    {}", rfc3339(run.start_ms));
+    outln!("started:    {}", rfc3339(run.start_ms));
     if let Some(end) = run.end_ms {
         let label = if run.end_is_detection {
             " (stale detection time, not actual end)"
         } else {
             ""
         };
-        println!("ended:      {}{label}", rfc3339(end));
+        outln!("ended:      {}{label}", rfc3339(end));
     }
-    println!("duration:   {}", duration_label(&run));
-    println!("exit:       {}", exit_label(&run));
+    outln!("duration:   {}", duration_label(&run));
+    outln!("exit:       {}", exit_label(&run));
     if run.timeout_fired {
-        println!("timeout:    fired (TERM-then-KILL applied)");
+        outln!("timeout:    fired (TERM-then-KILL applied)");
     }
     if let Some(by) = &run.interrupted_by {
-        println!("interrupted by: {by}");
+        outln!("interrupted by: {by}");
     }
     if let Some(err) = &run.start_error {
-        println!("start error: {err}");
+        outln!("start error: {err}");
     }
-    println!(
+    outln!(
         "wrapper pid: {}   child pid: {}",
         run.wrapper.pid,
         pid_label(run.child_pid)
     );
     if run.long_run_fired {
-        println!("long_run:   alert fired mid-run");
+        outln!("long_run:   alert fired mid-run");
     }
     if run.detached_children {
-        println!("detached:   child processes still held the output pipe at exit");
+        outln!("detached:   child processes still held the output pipe at exit");
     }
     for (name, m) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
-        println!(
+        outln!(
             "{name}:     {} produced, {} stored, {} omitted{}{}",
             m.bytes_total,
             m.bytes_stored,
@@ -348,12 +355,12 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
         );
     }
     if let Some(pruned) = run.output_pruned_ms {
-        println!("output pruned at: {}", rfc3339(pruned));
+        outln!("output pruned at: {}", rfc3339(pruned));
     }
     if !deliveries.is_empty() {
-        println!("deliveries:");
+        outln!("deliveries:");
         for d in &deliveries {
-            println!(
+            outln!(
                 "  - event={} reporter={} state={} attempts={}{}{}{}{}",
                 d.event,
                 d.reporter,
@@ -380,8 +387,8 @@ pub fn cmd_show(args: ShowArgs) -> CmdResult {
         }
     }
     for (_, name, meta) in wanted.iter().filter(|(wanted, ..)| *wanted) {
-        println!("--- {name} ---");
-        print!("{}", read_stream(meta).unwrap_or_default());
+        outln!("--- {name} ---");
+        out!("{}", read_stream(meta).unwrap_or_default());
     }
     Ok(0)
 }
@@ -402,16 +409,21 @@ pub fn cmd_status(args: StatusArgs) -> CmdResult {
         return Ok(0);
     }
     if runs.is_empty() {
-        println!("no active or stale runs");
+        outln!("no active or stale runs");
         return Ok(0);
     }
-    println!(
+    outln!(
         "{:<24}  {:<26}  {:>8}  {:>8}  {:<20}  {:>10}  STATE",
-        "JOB", "RUN ID", "WPID", "CPID", "STARTED (UTC)", "AGE"
+        "JOB",
+        "RUN ID",
+        "WPID",
+        "CPID",
+        "STARTED (UTC)",
+        "AGE"
     );
     let now = now_ms();
     for r in &runs {
-        println!(
+        outln!(
             "{:<24}  {:<26}  {:>8}  {:>8}  {:<20}  {:>10}  {}",
             ellipsize(&r.job_id, 24),
             r.run_id,

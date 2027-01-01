@@ -7,7 +7,7 @@ use crate::commands::{CmdResult, StateArgs};
 use crate::config;
 use crate::message::Notification;
 use crate::report::{SendOutcome, Sender, per_reporter_budget};
-use crate::util::{error, warn};
+use crate::util::{error, outln, stderr_line, warn};
 
 #[derive(clap::Args)]
 pub struct NotifyTestArgs {
@@ -44,9 +44,12 @@ pub fn send_tests(config: Option<PathBuf>, only: Option<&str>) -> CmdResult {
         Some(name) => {
             error(format_args!("reporter {name:?} is not configured"));
             if configured.is_empty() {
-                eprintln!("  (no reporters are configured at all)");
+                stderr_line("  (no reporters are configured at all)");
             } else {
-                eprintln!("  configured reporters: {}", configured.join(", "));
+                stderr_line(format_args!(
+                    "  configured reporters: {}",
+                    configured.join(", ")
+                ));
             }
             return Ok(1);
         }
@@ -71,9 +74,9 @@ pub fn send_tests(config: Option<PathBuf>, only: Option<&str>) -> CmdResult {
         }
         .render(reporter);
         match sender.send(&rendered, per_reporter_budget()) {
-            SendOutcome::Delivered => println!("{name}: OK"),
+            SendOutcome::Delivered => outln!("{name}: OK"),
             SendOutcome::Failed { error, .. } => {
-                println!("{name}: FAILED — {error}");
+                outln!("{name}: FAILED — {error}");
                 failed = true;
             }
         }
