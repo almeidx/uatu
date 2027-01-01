@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Write;
+use std::num::NonZeroU64;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -54,25 +55,79 @@ impl Ring {
         self.buf.extend(data);
     }
 
-    fn omitted(&self) -> u64 {
-        self.total_pushed - self.buf.len() as u64
+    /// Write the marker, if bytes were evicted, and then the ring. `stored`
+    /// counts the ring bytes written, also when a later write fails; the
+    /// marker is bookkeeping, not stored content.
+    fn flush(&self, file: &mut File, stored: &mut u64) -> std::io::Result<()> {
+        let evicted = self.total_pushed - self.buf.len() as u64;
+        if evicted > 0 {
+            let marker = format!("\n--- uatu: {evicted} bytes omitted (capped capture) ---\n");
+            file.write_all(marker.as_bytes())?;
+        }
+        let (a, b) = self.buf.as_slices();
+        for part in [a, b] {
+            file.write_all(part)?;
+            *stored += part.len() as u64;
+        }
+        Ok(())
     }
 }
 
-struct Capped {
-    head_remaining: u64,
-    tail: Ring,
+/// Where the next bytes of a stream that has not degraded go.
+enum Region {
+    /// `Keep::Full`: the file, without a limit.
+    Everything,
+    /// The file, for `remaining` more bytes.
+    Head {
+        remaining: NonZeroU64,
+        tail_bytes: u64,
+    },
+    /// The ring, which `finalize` writes to the file.
+    Tail(Ring),
+}
+
+impl Region {
+    /// Capped mode with `head_left` bytes of head still to fill.
+    fn capped(head_left: u64, tail_bytes: u64) -> Region {
+        match NonZeroU64::new(head_left) {
+            Some(remaining) => Region::Head {
+                remaining,
+                tail_bytes,
+            },
+            None => Region::Tail(Ring {
+                buf: VecDeque::new(),
+                cap: tail_bytes as usize,
+                total_pushed: 0,
+            }),
+        }
+    }
+}
+
+/// `Storing` moves through its regions in order; a failed write ends it.
+enum Phase {
+    Storing {
+        file: File,
+        region: Region,
+    },
+    /// Final: the file is closed and later bytes are only counted.
+    Degraded {
+        reason: String,
+    },
+}
+
+impl Phase {
+    fn write_failed(e: std::io::Error) -> Phase {
+        Phase::Degraded {
+            reason: format!("capture write error: {e}"),
+        }
+    }
 }
 
 struct Sink {
-    /// `None` once the stream has degraded.
-    file: Option<File>,
+    phase: Phase,
     path: PathBuf,
-    /// `None` stores everything.
-    capped: Option<Capped>,
     stored: u64,
     omitted: u64,
-    reason: Option<String>,
 }
 
 impl Sink {
@@ -83,111 +138,89 @@ impl Sink {
             .truncate(true)
             .mode(0o600)
             .open(&path);
-        let (file, reason) = match opened {
-            Ok(f) => (Some(f), None),
-            // Degraded from the start; keep consuming to count bytes.
-            Err(e) => (None, Some(format!("cannot open capture file: {e}"))),
+        let phase = match opened {
+            Ok(file) => Phase::Storing {
+                file,
+                region: match keep {
+                    Keep::Full => Region::Everything,
+                    Keep::Capped {
+                        head_bytes,
+                        tail_bytes,
+                    } => Region::capped(head_bytes, tail_bytes),
+                },
+            },
+            Err(e) => Phase::Degraded {
+                reason: format!("cannot open capture file: {e}"),
+            },
         };
         Sink {
-            file,
+            phase,
             path,
-            capped: match keep {
-                Keep::Full => None,
-                Keep::Capped {
-                    head_bytes,
-                    tail_bytes,
-                } => Some(Capped {
-                    head_remaining: head_bytes,
-                    tail: Ring {
-                        buf: VecDeque::new(),
-                        cap: tail_bytes as usize,
-                        total_pushed: 0,
-                    },
-                }),
-            },
             stored: 0,
             omitted: 0,
-            reason,
         }
-    }
-
-    fn write_file(&mut self, data: &[u8]) -> bool {
-        if let Some(f) = self.file.as_mut() {
-            match f.write_all(data) {
-                Ok(()) => {
-                    self.stored += data.len() as u64;
-                    return true;
-                }
-                Err(e) => {
-                    self.reason
-                        .get_or_insert_with(|| format!("capture write error: {e}"));
-                    self.file = None;
-                }
-            }
-        }
-        false
     }
 
     /// One redacted line (or fragment) arrives here.
-    fn accept(&mut self, mut data: &[u8]) {
-        if self.file.is_none() {
+    fn accept(&mut self, data: &[u8]) {
+        let Phase::Storing { file, region } = &mut self.phase else {
+            self.omitted += data.len() as u64;
+            return;
+        };
+        let to_file = match region {
+            Region::Everything => data.len(),
+            Region::Head { remaining, .. } => remaining.get().min(data.len() as u64) as usize,
+            Region::Tail(ring) => return ring.push(data),
+        };
+        let (head, rest) = data.split_at(to_file);
+        if let Err(e) = file.write_all(head) {
+            self.phase = Phase::write_failed(e);
             self.omitted += data.len() as u64;
             return;
         }
-        let head = match &self.capped {
-            None => data.len(),
-            Some(capped) => (capped.head_remaining as usize).min(data.len()),
-        };
-        if head > 0 {
-            if !self.write_file(&data[..head]) {
-                self.omitted += data.len() as u64;
-                return;
-            }
-            data = &data[head..];
+        self.stored += head.len() as u64;
+        if let Region::Head {
+            remaining,
+            tail_bytes,
+        } = region
+        {
+            *region = Region::capped(remaining.get() - head.len() as u64, *tail_bytes);
         }
-        if let Some(capped) = &mut self.capped {
-            capped.head_remaining -= head as u64;
-            if !data.is_empty() {
-                capped.tail.push(data);
-            }
+        if let Region::Tail(ring) = region {
+            ring.push(rest);
         }
     }
 
     fn finalize(mut self) -> CaptureMeta {
-        if let Some(capped) = self.capped.take() {
-            if self.reason.is_some() {
-                // Degraded: anything still in the ring is lost too.
-                self.omitted += capped.tail.total_pushed;
-            } else if capped.tail.total_pushed > 0 {
-                let evicted = capped.tail.omitted();
-                if evicted > 0 {
-                    let marker =
-                        format!("\n--- uatu: {evicted} bytes omitted (capped capture) ---\n");
-                    // marker bytes are bookkeeping, not stored content
-                    if self.write_file(marker.as_bytes()) {
-                        self.stored -= marker.len() as u64;
-                    }
-                }
-                let stored_before_tail = self.stored;
-                let (a, b) = capped.tail.buf.as_slices();
-                self.write_file(a);
-                self.write_file(b);
-                // Tail bytes that did not reach the file are as lost as the
-                // ones the ring evicted.
-                let tail_stored = self.stored - stored_before_tail;
-                self.omitted += capped.tail.total_pushed - tail_stored;
+        if let Phase::Storing {
+            file,
+            region: Region::Tail(ring),
+        } = &mut self.phase
+        {
+            let mut tail_stored = 0;
+            let flushed = ring.flush(file, &mut tail_stored);
+            self.stored += tail_stored;
+            // Tail bytes that did not reach the file are as lost as the ones
+            // the ring evicted.
+            self.omitted += ring.total_pushed - tail_stored;
+            if let Err(e) = flushed {
+                self.phase = Phase::write_failed(e);
             }
         }
-        if let Some(f) = self.file.take() {
-            let _ = f.sync_data();
-        }
-        let have_file = self.stored > 0 || self.reason.is_none() || self.path.exists();
+        let reason = match self.phase {
+            Phase::Storing { file, .. } => {
+                let _ = file.sync_data();
+                None
+            }
+            Phase::Degraded { reason } => Some(reason),
+        };
+        let have_file = self.stored > 0 || reason.is_none() || self.path.exists();
         CaptureMeta {
             path: have_file.then(|| self.path.to_string_lossy().into_owned()),
             bytes_total: 0, // the pump owns the raw byte counter; its caller fills this in
             bytes_stored: self.stored,
             bytes_omitted: self.omitted,
-            reason: self.reason,
+            reason,
         }
     }
 }
@@ -243,6 +276,7 @@ pub fn spawn_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::FromRawFd;
     use std::sync::mpsc;
 
     fn run_capture(
@@ -298,6 +332,45 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"hello\nworld\n");
         assert_eq!(meta.bytes_stored, 12);
         assert_eq!(meta.bytes_omitted, 0);
+    }
+
+    /// The file must hold `before`, a marker if `omitted` is not 0, and `after`.
+    #[track_caller]
+    fn check_capped(
+        (head, tail): (u64, u64),
+        chunks: &[&str],
+        before: &str,
+        omitted: u64,
+        after: &str,
+    ) {
+        let input = chunks.iter().map(|c| c.as_bytes().to_vec()).collect();
+        let (meta, path, _d) = run_capture(capped(head, tail), input, Redactor::empty());
+        let marker = match omitted {
+            0 => String::new(),
+            n => format!("\n--- uatu: {n} bytes omitted (capped capture) ---\n"),
+        };
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{before}{marker}{after}")
+        );
+        assert_eq!(meta.bytes_stored, (before.len() + after.len()) as u64);
+        assert_eq!(meta.bytes_omitted, omitted);
+        assert_eq!(meta.path.as_deref(), path.to_str());
+        assert_eq!(meta.reason, None);
+    }
+
+    #[test]
+    fn capped_boundaries() {
+        check_capped((4, 4), &[], "", 0, "");
+        check_capped((4, 4), &["abc\n"], "abc\n", 0, "");
+        check_capped((4, 4), &["abc\n", "def\n"], "abc\n", 0, "def\n");
+        check_capped((4, 4), &["abc\n", "def\n", "g"], "abc\n", 1, "ef\ng");
+        // One line spans the head, the omitted bytes and the whole ring.
+        check_capped((3, 4), &["abcdefghi\n"], "abc", 3, "ghi\n");
+        check_capped((3, 4), &["a\n", "bcd"], "a\nb", 0, "cd");
+        check_capped((0, 4), &["abc\n", "de"], "", 2, "c\nde");
+        check_capped((4, 0), &["abc\n", "de"], "abc\n", 2, "");
+        check_capped((0, 0), &["abc\n", "de"], "", 6, "");
     }
 
     #[test]
@@ -386,6 +459,54 @@ mod tests {
         let meta = task.join().unwrap();
         assert!(meta.reason.as_deref().unwrap().contains("cannot open"));
         assert_eq!(meta.bytes_stored, 0);
+        assert_eq!(meta.bytes_omitted, 6);
+        assert_eq!(meta.path, None);
+    }
+
+    #[test]
+    fn a_failed_write_at_any_point_ends_storage_and_keeps_the_counts() {
+        const MARKER: &str = "\n--- uatu: 6 bytes omitted (capped capture) ---\n";
+        // The last chunk still fits after an earlier, longer one did not.
+        let chunks = ["abcde", "fghij", "klmno", "pqr"];
+        let total = 18;
+        let cases = [
+            (Keep::Full, "abcdefghijklmnopqr".to_string()),
+            (capped(4, 8), format!("abcd{MARKER}klmnopqr")),
+        ];
+        for (keep, whole) in cases {
+            for room in 0..=whole.len() {
+                // A memfd sealed against growth refuses any write past `room`.
+                let fd =
+                    unsafe { libc::memfd_create(c"capture".as_ptr(), libc::MFD_ALLOW_SEALING) };
+                assert!(fd >= 0);
+                let disk = unsafe { File::from_raw_fd(fd) };
+                let path = PathBuf::from(format!("/proc/self/fd/{fd}"));
+                let mut sink = Sink::open(keep, path.clone());
+                disk.set_len(room as u64).unwrap();
+                let sealed = unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) };
+                assert_eq!(sealed, 0);
+
+                for chunk in chunks {
+                    sink.accept(chunk.as_bytes());
+                }
+                let meta = sink.finalize();
+
+                let content = std::fs::read_to_string(&path).unwrap();
+                let written = content.trim_end_matches('\0');
+                assert!(whole.starts_with(written), "room {room}: {written:?}");
+                let stored = written.replace(MARKER, "").len() as u64;
+                assert_eq!(meta.bytes_stored, stored, "room {room}");
+                assert_eq!(meta.bytes_omitted, total - stored, "room {room}");
+                assert_eq!(meta.path.as_deref(), path.to_str(), "room {room}");
+                match meta.reason {
+                    None => assert_eq!(written, whole, "room {room}"),
+                    Some(reason) => {
+                        assert!(room < whole.len(), "room {room}: {reason}");
+                        assert!(reason.starts_with("capture write error: "), "{reason}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
