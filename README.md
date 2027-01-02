@@ -136,7 +136,9 @@ One TOML file: `--config PATH`, else `~/.config/uatu/uatu.toml`, else
 `/etc/uatu/uatu.toml`. `uatu init --stdout` prints every key with comments.
 
 Precedence: CLI flag > `[jobs.<name>]` > global > built-in default. At
-runtime unknown keys only warn; `uatu config validate` rejects them.
+runtime unknown keys only warn; `uatu config validate` rejects them. It also
+quotes the line or value that is wrong. Runtime messages do not, because they
+end up in cron mail and in the log.
 
 ```toml
 [notify]

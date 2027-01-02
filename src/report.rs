@@ -237,13 +237,13 @@ async fn send_smtp_inner(cfg: &SmtpCfg, subject: &str, body: &str) -> Result<(),
         .from(
             cfg.from
                 .parse()
-                .map_err(|e| format!("invalid from address {:?}: {e}", cfg.from))?,
+                .map_err(|e| format!("invalid from address: {e}"))?,
         )
         .subject(subject);
-    for r in &cfg.recipients {
+    for (i, r) in cfg.recipients.iter().enumerate() {
         msg = msg.to(r
             .parse()
-            .map_err(|e| format!("invalid recipient {r:?}: {e}"))?);
+            .map_err(|e| format!("invalid address {} in recipients: {e}", i + 1))?);
     }
     let email = msg
         .header(lettre::message::header::ContentType::TEXT_PLAIN)

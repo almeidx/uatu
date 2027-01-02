@@ -1488,7 +1488,7 @@ fn unusable_config_at_a_missing_path_or_the_default_location_is_not_ignored() {
             let (code, err) = run(args);
             assert_eq!(code, Some(1), "{args:?} with {path:?}: {err}");
             // The suggested command checks the file that was refused.
-            let hint = err.split('`').nth(1).expect("a suggested command");
+            let hint = err.rsplit('`').nth(1).expect("a suggested command");
             let hint = hint.replacen("uatu", common::uatu_bin(), 1);
             let out = std::process::Command::new("sh")
                 .args(["-c", &hint])

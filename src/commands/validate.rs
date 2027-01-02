@@ -44,7 +44,7 @@ pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
     let mut notes: Vec<String> = Vec::new();
 
     // Unknown keys (typo protection) and type errors are hard errors here.
-    let parsed = config::parse_document(&doc);
+    let parsed = config::parse_document_quoting(&doc);
     let cfg = parsed.config;
     let mut errors = parsed.warnings;
     errors.extend(parsed.redaction_invalid);
