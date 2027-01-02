@@ -125,10 +125,49 @@ jobs:
             dist/uatu-${{ matrix.target }}.tar.gz
             dist/uatu-${{ matrix.target }}.tar.gz.sha256
 
+  release-target-test:
+    name: Test release build (${{ matrix.target }})
+    needs: release-target-build
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Download the release build
+        uses: actions/download-artifact@v8
+        with:
+          name: uatu-${{ matrix.target }}
+          path: release-build
+
+      - name: Unpack it
+        run: tar -xzf release-build/uatu-${{ matrix.target }}.tar.gz -C release-build uatu
+
+      # Only the integration tests run the binary.
+      - name: Integration tests
+        run: cargo test --test '*'
+        env:
+          UATU_TEST_BIN: ${{ github.workspace }}/release-build/uatu
+
   result:
     name: CI
     if: ${{ always() }}
-    needs: [lint, test, release-target-build]
+    needs: [lint, test, release-target-build, release-target-test]
     runs-on: ubuntu-slim
     steps:
       - name: Fail unless every job passed

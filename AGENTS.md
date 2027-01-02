@@ -42,6 +42,9 @@ use in-process fake Discord/SMTP servers).
   email. Prefer these over mocks. `TestEnv::sql()` is a raw SQLite connection
   for asserting on stored state (the schema is a stable on-disk contract);
   `Db`'s own connection is private.
+- `UATU_TEST_BIN=/abs/path/uatu cargo test --test '*'` runs the integration
+  tests against another binary. CI does that with the musl release builds, so do
+  not assert on libc error wording that differs there (use `(os error N)`).
 - Send-budget timing in tests is controlled with env vars
   `UATU_PER_REPORTER_BUDGET_MS` and `UATU_OVERALL_BUDGET_MS`
   (see `src/report.rs`) — use them instead of long sleeps.
