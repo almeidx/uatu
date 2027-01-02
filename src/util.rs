@@ -83,7 +83,10 @@ pub fn stderr_line(line: impl std::fmt::Display) {
         let line = Arc::clone(&line);
         move || {
             let _ = std::io::stderr().write_all(line.as_bytes());
-            let _ = done.send(unsafe { libc::gettid() });
+            // Not `libc::gettid`: the musl of the x86_64 release build lacks it, and
+            // the call then jumps to address 0.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            let _ = done.send(tid as libc::pid_t);
         }
     });
     let Ok(writer) = writer else {
