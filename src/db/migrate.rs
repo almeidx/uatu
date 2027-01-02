@@ -1,40 +1,71 @@
-//! Forward-only schema migrations, each inside one exclusive
-//! transaction and keyed on `user_version`. Migration SQL is history: never
-//! edit a shipped step, add a new one.
+//! Forward-only schema migrations. Each step runs in one exclusive
+//! transaction and is picked by the `user_version` read inside it, so
+//! processes that open an old database together apply every step once.
+//! Migration SQL is history: never edit a shipped step, add a new one.
+
+use rusqlite::{Connection, TransactionBehavior};
 
 use super::{Bound, Db, SCHEMA_VERSION, StateError};
 
+const FIRST_NEWER_VERSION: i64 = SCHEMA_VERSION + 1;
+
+/// Where a database stands, by its `user_version`.
+enum Schema {
+    Current,
+    /// Written by a newer uatu.
+    Newer(i64),
+    /// Holds the SQL of the next step, which also sets the version it reaches.
+    Behind(&'static str),
+}
+
+impl Schema {
+    fn read(conn: &Connection) -> Result<Schema, StateError> {
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        // No catch-all arm: raising SCHEMA_VERSION without adding the step
+        // from the previous version must not compile.
+        Ok(match version {
+            SCHEMA_VERSION => Schema::Current,
+            FIRST_NEWER_VERSION.. => Schema::Newer(version),
+            ..=0 => Schema::Behind(CREATE),
+            1 => Schema::Behind(ADD_DIGEST_WINDOW),
+            2 | 3 => Schema::Behind(ADD_DIGEST_COHORTS),
+        })
+    }
+}
+
 impl Db {
-    pub(super) fn migrate(&self, bound: &Bound) -> Result<(), StateError> {
-        bound.arm(&self.conn)?;
-        let mut v: i64 = self
-            .conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v > SCHEMA_VERSION {
-            return Err(StateError::NewerSchema(v));
-        }
-        if v == SCHEMA_VERSION {
-            return Ok(());
-        }
-        if v == 1 {
+    pub(super) fn migrate(&mut self, bound: &Bound) -> Result<(), StateError> {
+        loop {
             bound.arm(&self.conn)?;
-            self.conn.execute_batch(
-                r#"
-BEGIN EXCLUSIVE;
+            // Read without a lock first: every run opens a current database.
+            match Schema::read(&self.conn)? {
+                Schema::Current => return Ok(()),
+                Schema::Newer(version) => return Err(StateError::NewerSchema(version)),
+                Schema::Behind(_) => {}
+            }
+            bound.arm(&self.conn)?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Exclusive)?;
+            // Another process may have moved the version during the lock wait.
+            if let Schema::Behind(step) = Schema::read(&tx)? {
+                tx.execute_batch(step)?;
+                tx.commit()?;
+            }
+        }
+    }
+}
+
+/// Version 1 to 2.
+const ADD_DIGEST_WINDOW: &str = r#"
 ALTER TABLE deliveries ADD COLUMN digest_period TEXT;
 ALTER TABLE deliveries ADD COLUMN digest_start_ms INTEGER;
 ALTER TABLE deliveries ADD COLUMN digest_end_ms INTEGER;
 PRAGMA user_version = 2;
-COMMIT;
-"#,
-            )?;
-            v = 2;
-        }
-        if matches!(v, 2 | 3) {
-            bound.arm(&self.conn)?;
-            self.conn.execute_batch(
-                r#"
-BEGIN EXCLUSIVE;
+"#;
+
+/// Version 2 or 3 to 4.
+const ADD_DIGEST_COHORTS: &str = r#"
 DROP INDEX IF EXISTS idx_deliv_digest;
 ALTER TABLE deliveries ADD COLUMN digest_cohort_id INTEGER;
 CREATE TABLE IF NOT EXISTS runs (
@@ -184,16 +215,10 @@ WHERE digest_cohort_id IN (SELECT id FROM digest_cohorts WHERE state='queued')
   AND state IN ('queued', 'sending');
 
 PRAGMA user_version = 4;
-COMMIT;
-"#,
-            )?;
-            return Ok(());
-        }
-        // Fresh database: create the current schema directly.
-        bound.arm(&self.conn)?;
-        self.conn.execute_batch(
-            r#"
-BEGIN EXCLUSIVE;
+"#;
+
+/// Fresh database to 4: create the current schema directly.
+const CREATE: &str = r#"
 CREATE TABLE IF NOT EXISTS runs (
   run_id TEXT PRIMARY KEY,
   job_id TEXT NOT NULL,
@@ -283,9 +308,4 @@ CREATE INDEX IF NOT EXISTS idx_deliv_cohort_state ON deliveries(digest_cohort_id
 CREATE INDEX IF NOT EXISTS idx_digest_cohort_due ON digest_cohorts(state, next_attempt_ms);
 CREATE INDEX IF NOT EXISTS idx_digest_cohort_prune ON digest_cohorts(digest_end_ms, state);
 PRAGMA user_version = 4;
-COMMIT;
-"#,
-        )?;
-        Ok(())
-    }
-}
+"#;

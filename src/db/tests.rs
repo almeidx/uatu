@@ -350,6 +350,258 @@ fn newer_schema_refused() {
     }
 }
 
+/// A WAL database at schema `version` (0 is empty) with one immediate
+/// delivery and, where the schema has digest columns, two members of one digest.
+fn old_database(version: i64) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("uatu.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    if version >= 1 {
+        conn.execute_batch(
+            r#"
+CREATE TABLE deliveries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT NOT NULL,
+  job_id TEXT NOT NULL,
+  event TEXT NOT NULL,
+  reporter TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_ms INTEGER NOT NULL,
+  next_attempt_ms INTEGER,
+  delivered_ms INTEGER,
+  last_error TEXT,
+  owner_pid INTEGER,
+  owner_start_ticks INTEGER,
+  owner_boot_id TEXT
+);
+INSERT INTO deliveries (run_id, job_id, event, reporter, state, created_ms)
+VALUES ('R1', 'job-a', 'failure', 'discord.main', 'queued', 10);
+"#,
+        )
+        .unwrap();
+    }
+    if version >= 2 {
+        conn.execute_batch(
+            r#"
+ALTER TABLE deliveries ADD COLUMN digest_period TEXT;
+ALTER TABLE deliveries ADD COLUMN digest_start_ms INTEGER;
+ALTER TABLE deliveries ADD COLUMN digest_end_ms INTEGER;
+CREATE INDEX idx_deliv_digest ON deliveries(state, event, reporter);
+INSERT INTO deliveries (run_id, job_id, event, reporter, state, created_ms,
+  digest_period, digest_start_ms, digest_end_ms)
+VALUES ('R2', 'job-a', 'digest', 'discord.main', 'queued', 10, 'daily', 0, 1000),
+       ('R3', 'job-b', 'digest', 'discord.main', 'queued', 20, 'daily', 0, 1000);
+"#,
+        )
+        .unwrap();
+    }
+    conn.pragma_update(None, "user_version", version).unwrap();
+    (dir, path)
+}
+
+fn schema_version(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn failed_step_rolls_back_completely() {
+    let (_dir, path) = old_database(2);
+    let conn = Connection::open(&path).unwrap();
+    // Makes the step fail after it has dropped an index and added a column.
+    conn.execute_batch("CREATE TABLE digest_cohorts (id INTEGER)")
+        .unwrap();
+    let schema = |conn: &Connection| -> Vec<String> {
+        conn.prepare("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    let before = schema(&conn);
+    assert!(Db::open(&path, None).is_err());
+    assert_eq!(schema(&conn), before);
+    assert_eq!(schema_version(&conn), 2);
+}
+
+#[test]
+fn deadline_is_checked_again_between_steps() {
+    let (_dir, path) = old_database(1);
+    let mut db = Db {
+        conn: Connection::open(&path).unwrap(),
+    };
+    let deadline = Instant::now() + Duration::from_millis(100);
+    db.conn
+        .wal_hook(Some(move |_: &mut _, _| {
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Ok(())
+        }))
+        .unwrap();
+    let error = db
+        .migrate(&Bound {
+            deadline: Some(deadline),
+            what: "migration",
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "migration deadline exceeded");
+    assert_ne!(schema_version(&db.conn), SCHEMA_VERSION);
+}
+
+#[test]
+fn current_schema_opens_while_another_process_writes() {
+    let (_dir, db) = test_db();
+    db.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let path = db.conn.path().unwrap();
+    Db::open(Path::new(path), None).unwrap();
+}
+
+#[test]
+fn negative_version_counts_as_fresh() {
+    let (_dir, path) = old_database(0);
+    Connection::open(&path)
+        .unwrap()
+        .pragma_update(None, "user_version", -1)
+        .unwrap();
+    let db = Db::open(&path, None).unwrap();
+    assert_eq!(schema_version(&db.conn), SCHEMA_VERSION);
+    db.insert_fixture_run(&RunRow::fixture("R1", "job-a", RunStatus::Success, 10))
+        .unwrap();
+}
+
+const UNBOUNDED: Bound = Bound {
+    deadline: None,
+    what: "migration",
+};
+
+/// Migrate over `openers` connections that all read the version before
+/// `meanwhile` runs: it holds the write lock until the busy handler of every
+/// opener has reported a wait, and then commits.
+fn migrate_after_stale_read(
+    path: &Path,
+    openers: usize,
+    meanwhile: impl FnOnce(&Connection),
+) -> Vec<Result<(), StateError>> {
+    let holder = Connection::open(path).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (waiting, waits) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        // Owned here so that a failed expectation releases the lock.
+        let holder = holder;
+        let openers: Vec<_> = (0..openers)
+            .map(|_| {
+                let mut db = Db {
+                    conn: Connection::open(path).unwrap(),
+                };
+                let mut waiting = Some(waiting.clone());
+                db.conn
+                    .busy_handler(Some(move |_| {
+                        if let Some(waiting) = waiting.take() {
+                            let _ = waiting.send(());
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                        true
+                    }))
+                    .unwrap();
+                scope.spawn(move || db.migrate(&UNBOUNDED))
+            })
+            .collect();
+        drop(waiting);
+        for _ in &openers {
+            waits.recv().expect("every opener waits for the write lock");
+        }
+        meanwhile(&holder);
+        holder.execute_batch("COMMIT").unwrap();
+        openers
+            .into_iter()
+            .map(|opener| opener.join().unwrap())
+            .collect()
+    })
+}
+
+/// `expected` counts the deliveries, the cohorts, and the cohorts' members.
+fn assert_openers_migrate_once(version: i64, expected: (i64, i64, i64)) {
+    let (_dir, path) = old_database(version);
+    let results = migrate_after_stale_read(&path, 8, |_| {});
+    let failed: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(
+        failed.is_empty(),
+        "{} of 8 failed: {failed:?}",
+        failed.len()
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&conn), SCHEMA_VERSION);
+    let counts = conn
+        .query_row(
+            r#"SELECT (SELECT COUNT(*) FROM deliveries), COUNT(*), COALESCE(SUM(member_count), 0)
+FROM digest_cohorts"#,
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, expected);
+}
+
+#[test]
+fn concurrent_openers_migrate_v1_once() {
+    assert_openers_migrate_once(1, (1, 0, 0));
+}
+
+#[test]
+fn concurrent_openers_migrate_v2_once() {
+    assert_openers_migrate_once(2, (3, 1, 2));
+}
+
+#[test]
+fn concurrent_openers_migrate_v3_once() {
+    assert_openers_migrate_once(3, (3, 1, 2));
+}
+
+#[test]
+fn v1_migration_continues_from_where_another_process_left_it() {
+    let (_dir, path) = old_database(1);
+    let mut db = Db {
+        conn: Connection::open(&path).unwrap(),
+    };
+    // Runs after the first step commits, with the write lock released.
+    let mut other = Some(path);
+    db.conn
+        .wal_hook(Some(move |_: &mut _, _| {
+            if let Some(path) = other.take() {
+                Db::open(&path, None).unwrap();
+            }
+            Ok(())
+        }))
+        .unwrap();
+    db.migrate(&UNBOUNDED).unwrap();
+    assert_eq!(schema_version(&db.conn), SCHEMA_VERSION);
+}
+
+#[test]
+fn stale_fresh_read_leaves_a_newer_schema_alone() {
+    let (_dir, path) = old_database(0);
+    let newer = SCHEMA_VERSION + 1;
+    let results = migrate_after_stale_read(&path, 1, |conn| {
+        conn.execute_batch("CREATE TABLE from_newer (id INTEGER)")
+            .unwrap();
+        conn.pragma_update(None, "user_version", newer).unwrap();
+    });
+    assert!(
+        matches!(results[..], [Err(StateError::NewerSchema(v))] if v == newer),
+        "{results:?}"
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(schema_version(&conn), newer);
+    let objects: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(objects, 1, "the newer schema gained tables or indexes");
+}
+
 #[test]
 fn prefix_resolution() {
     let (_d, db) = test_db();
