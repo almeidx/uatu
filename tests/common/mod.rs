@@ -8,11 +8,21 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+/// The binary under test: the one that cargo built, or the one at the absolute
+/// path in `UATU_TEST_BIN`. CI uses that to test the release builds.
 pub fn uatu_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_uatu")
+    static BIN: LazyLock<String> = LazyLock::new(|| {
+        std::env::var("UATU_TEST_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_uatu").into())
+    });
+    &BIN
+}
+
+/// Whether [`uatu_bin`] is fast. A binary from outside counts as a release build.
+pub fn uatu_is_optimized() -> bool {
+    std::env::var_os("UATU_TEST_BIN").is_some() || !cfg!(debug_assertions)
 }
 
 /// Lower a resource limit of this process, for `Command::pre_exec`.

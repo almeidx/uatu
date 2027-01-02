@@ -269,7 +269,7 @@ const OBSTACLES: [(Obstruct, &str); 4] = [
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             symlink(path, path).unwrap();
         },
-        "symbolic links",
+        "(os error 40)", // ELOOP; the wording depends on the libc
     ),
 ];
 

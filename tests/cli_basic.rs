@@ -827,14 +827,18 @@ fn show_resolves_unique_prefix_and_errors_on_ambiguous() {
 fn status_shows_active_run_with_pids() {
     let env = TestEnv::new();
     let mut child = common::spawn_sleeper(&env, "2", &["--name", "sleepy"]);
+    // The run is active a little before its child has started.
     if !common::wait_until(std::time::Duration::from_secs(3), || {
-        let (_, out, _) = env.run_code(&["status"]);
-        out.contains("sleepy") && out.contains("active")
+        let (_, out, _) = env.run_code(&["status", "--json"]);
+        serde_json::from_str::<serde_json::Value>(&out)
+            .is_ok_and(|runs| runs[0]["child_pid"].is_i64())
     }) {
         let (_, status, serr) = env.run_code(&["status"]);
         let (_, hist, _) = env.run_code(&["history"]);
         panic!("active run never appeared.\nstatus:\n{status}\n{serr}\nhistory:\n{hist}");
     }
+    let (_, out, _) = env.run_code(&["status"]);
+    assert!(out.contains("sleepy") && out.contains("active"), "{out}");
     let (_, out, _) = env.run_code(&["status", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     let run = &v[0];
