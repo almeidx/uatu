@@ -1011,12 +1011,13 @@ fn detached_child_holding_only_one_stream_is_noted() {
     }
 }
 
-/// A config under which a debug build captures about 1 MB/s of short lines, so
-/// that passthrough gets far ahead of capture. A rule with `\b` depends on what
+/// A config under which uatu captures about 1 MB/s of short lines, so that
+/// passthrough gets far ahead of capture. An optimized build needs more rules. A rule with `\b` depends on what
 /// surrounds a match, so each line has to be searched on its own, however
 /// capture groups its input.
 fn slow_capture_config(mode: &str) -> String {
-    let rules: Vec<String> = (0..4)
+    let count = if common::uatu_is_optimized() { 130 } else { 4 };
+    let rules: Vec<String> = (0..count)
         .map(|i| format!("\"\\\\b[a-z]+{i}=[^ ]+\""))
         .collect();
     format!(
@@ -1332,11 +1333,13 @@ fn second_attempt_to_start_the_job_sets_up_the_same_output() {
 }
 
 /// uatu's warning about lost output, as the only line on its stderr.
+/// `error` is the end of the message, for errors that each libc words its own way.
 fn assert_one_loss(env: &TestEnv, stderr: &[u8], bytes: &str, stream: &str, error: &str) {
-    assert_eq!(
-        String::from_utf8_lossy(stderr),
-        format!("uatu: warning: {bytes} bytes of the job's {stream} were lost: {error}\n")
-    );
+    let stderr = String::from_utf8_lossy(stderr);
+    let start = format!("uatu: warning: {bytes} bytes of the job's {stream} were lost: ");
+    let reported = stderr.strip_prefix(&start).expect(&stderr);
+    assert!(reported.ends_with(&format!("{error}\n")), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
     let log = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
     assert_eq!(log.matches("passthrough_degraded").count(), 1, "{log}");
 }
@@ -1405,13 +1408,7 @@ fn output_lost_on_stderr_is_reported() {
     }
     let _ = receiver.shutdown(std::net::Shutdown::Both); // never blocks uatu
     assert_eq!(child.wait().unwrap().code(), Some(5));
-    assert_one_loss(
-        &env,
-        &output,
-        "5000",
-        "stderr",
-        "Message too long (os error 90)",
-    );
+    assert_one_loss(&env, &output, "5000", "stderr", "(os error 90)");
 }
 
 #[test]
@@ -1460,8 +1457,7 @@ fn stream_that_may_come_back_or_only_returns_errors_is_still_captured() {
         let captured = std::fs::read_to_string(path.as_str().unwrap()).unwrap();
         assert_eq!(captured, "x\n");
         if warned {
-            let error = "Input/output error (os error 5)";
-            assert_one_loss(&env, &out.stderr, "2", "stdout", error);
+            assert_one_loss(&env, &out.stderr, "2", "stdout", "(os error 5)");
         } else {
             assert_eq!(out.stderr, b"");
         }
