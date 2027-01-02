@@ -89,6 +89,17 @@ jobs:
       - name: Build release binary
         run: cross build --release --target ${{ matrix.target }}
 
+      # The tests run on glibc. A libc function that musl lacks links anyway and
+      # crashes when it is called, so run a job with a uatu message on stderr.
+      - name: Smoke test
+        run: |
+          printf '[global]\nunknown = 1\n' > target/smoke.toml
+          code=0
+          cross run --release --target ${{ matrix.target }} -- run --config target/smoke.toml \
+            --data-dir /tmp/smoke -- sh -c 'echo the job ran; exit 5' > target/smoke.out || code=$?
+          grep -qx 'the job ran' target/smoke.out
+          test "$code" = 5
+
       - name: Verify static linkage
         if: ${{ matrix.verify_static }}
         run: |
