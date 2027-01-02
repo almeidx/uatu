@@ -67,12 +67,55 @@ struct DigestModel<'a> {
     successes: Vec<&'a DigestExecutionDetail>,
 }
 
+/// How much of one job summary a digest shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobView {
+    Omitted,
+    WithoutSchedule,
+    Full,
+}
+
 struct DigestSelection {
     base_lines: Vec<bool>,
-    /// `None` omits the job. `Some(false)` drops only its optional schedule.
-    job_schedules: Vec<Option<bool>>,
+    jobs: Vec<JobView>,
     problem_count: usize,
     success_count: usize,
+}
+
+/// A selection and the body it renders to under the cap. After construction
+/// only [`Self::admit`] changes the selection, so the one held always fits.
+struct DigestFit<R> {
+    render: R,
+    selection: DigestSelection,
+    body: String,
+}
+
+impl<R: Fn(&DigestSelection) -> Option<String>> DigestFit<R> {
+    /// `None` when even the starting selection does not fit.
+    fn new(render: R, selection: DigestSelection) -> Option<Self> {
+        let body = render(&selection)?;
+        Some(Self {
+            render,
+            selection,
+            body,
+        })
+    }
+
+    /// Set one part of the selection to `value` if the result still fits;
+    /// otherwise leave the selection as it was. Returns whether it fit.
+    fn admit<T>(&mut self, part: impl Fn(&mut DigestSelection) -> &mut T, value: T) -> bool {
+        let previous = std::mem::replace(part(&mut self.selection), value);
+        match (self.render)(&self.selection) {
+            Some(body) => {
+                self.body = body;
+                true
+            }
+            None => {
+                *part(&mut self.selection) = previous;
+                false
+            }
+        }
+    }
 }
 
 const DIGEST_MAX_FIELD_CHARS: usize = 512;
@@ -307,17 +350,18 @@ fn digest_email_base_lines(ctx: &DigestMsgCtx<'_>) -> Vec<String> {
 fn digest_job_lines(
     job: &DigestJobSummary,
     format: DigestFormat,
-    include_schedule: bool,
+    schedule: Option<&str>,
 ) -> Vec<String> {
+    let schedule = schedule.and_then(|label| digest_text(label, format));
     match format {
-        DigestFormat::Discord => digest_discord_job_lines(job, include_schedule),
-        DigestFormat::Email => digest_email_job_lines(job, include_schedule),
+        DigestFormat::Discord => digest_discord_job_lines(job, schedule),
+        DigestFormat::Email => digest_email_job_lines(job, schedule),
     }
 }
 
 /// Two lines per job: a bold headline carrying the outcome, then the stats as
 /// Discord subtext. The alternation is what makes a long digest scannable.
-fn digest_discord_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec<String> {
+fn digest_discord_job_lines(job: &DigestJobSummary, schedule: Option<String>) -> Vec<String> {
     let format = DigestFormat::Discord;
     let mut headline = format!(
         "{} **{}** · {}",
@@ -350,19 +394,14 @@ fn digest_discord_job_lines(job: &DigestJobSummary, include_schedule: bool) -> V
         latest_stat.push_str(&format!(" ({})", format_duration_ms(duration_ms)));
     }
     stats.push(latest_stat);
-    if include_schedule
-        && let Some(schedule) = latest
-            .schedule_label
-            .as_deref()
-            .and_then(|label| digest_text(label, format))
-    {
+    if let Some(schedule) = schedule {
         stats.push(format!("schedule {schedule}"));
     }
 
     vec![headline, format!("-# {}", stats.join(" · "))]
 }
 
-fn digest_email_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec<String> {
+fn digest_email_job_lines(job: &DigestJobSummary, schedule: Option<String>) -> Vec<String> {
     let format = DigestFormat::Email;
     let duration_line = match job.durations {
         Some(durations) => format!(
@@ -380,10 +419,7 @@ fn digest_email_job_lines(job: &DigestJobSummary, include_schedule: bool) -> Vec
         digest_time(latest.start_ms, format),
         digest_duration(latest.duration_ms)
     );
-    if include_schedule
-        && let Some(schedule) = &latest.schedule_label
-        && let Some(schedule) = digest_text(schedule, format)
-    {
+    if let Some(schedule) = schedule {
         latest_line.push_str(&format!("; schedule={schedule}"));
     }
 
@@ -428,9 +464,9 @@ fn digest_execution_line(detail: &DigestExecutionDetail, format: DigestFormat) -
 
 fn digest_omissions(ctx: &DigestMsgCtx<'_>, selection: &DigestSelection) -> (u64, u64) {
     let included_jobs = selection
-        .job_schedules
+        .jobs
         .iter()
-        .filter(|schedule| schedule.is_some())
+        .filter(|view| **view != JobView::Omitted)
         .count() as u64;
     let included_executions = selection
         .problem_count
@@ -494,9 +530,11 @@ fn digest_selected_lines(
         .collect::<Vec<_>>();
 
     let mut jobs_started = false;
-    for (job, schedule) in model.jobs.iter().zip(&selection.job_schedules) {
-        let Some(include_schedule) = schedule else {
-            continue;
+    for (job, view) in model.jobs.iter().zip(&selection.jobs) {
+        let schedule = match view {
+            JobView::Omitted => continue,
+            JobView::WithoutSchedule => None,
+            JobView::Full => job.latest.schedule_label.as_deref(),
         };
         if !jobs_started {
             lines.extend(digest_section_header(format, "Jobs", None));
@@ -504,7 +542,7 @@ fn digest_selected_lines(
         } else if matches!(format, DigestFormat::Discord) {
             lines.push(String::new());
         }
-        lines.extend(digest_job_lines(job, format, *include_schedule));
+        lines.extend(digest_job_lines(job, format, schedule));
     }
     if selection.problem_count > 0 {
         lines.extend(digest_section_header(
@@ -565,6 +603,9 @@ fn digest_body_for_selection(
 fn digest_body(ctx: &DigestMsgCtx<'_>, format: DigestFormat, cap: usize) -> String {
     let model = digest_model(ctx.summary);
     let base_lines = digest_base_lines(ctx, format);
+    let render = |selection: &DigestSelection| {
+        digest_body_for_selection(ctx, &model, &base_lines, selection, format, cap)
+    };
 
     // This all-data candidate is attempted only when exact totals prove the
     // already bounded input contains the complete cohort. Large cohorts never
@@ -575,85 +616,64 @@ fn digest_body(ctx: &DigestMsgCtx<'_>, format: DigestFormat, cap: usize) -> Stri
     if input_is_complete {
         let complete = DigestSelection {
             base_lines: vec![true; base_lines.len()],
-            job_schedules: model.jobs.iter().map(|_| Some(true)).collect(),
+            jobs: vec![JobView::Full; model.jobs.len()],
             problem_count: model.problems.len(),
             success_count: model.successes.len(),
         };
-        if let Some(body) =
-            digest_body_for_selection(ctx, &model, &base_lines, &complete, format, cap)
-        {
+        if let Some(body) = render(&complete) {
             return body;
         }
     }
 
-    let mut selection = DigestSelection {
+    let empty = DigestSelection {
         base_lines: vec![false; base_lines.len()],
-        job_schedules: model.jobs.iter().map(|_| None).collect(),
+        jobs: vec![JobView::Omitted; model.jobs.len()],
         problem_count: 0,
         success_count: 0,
     };
     // When even the compact exact-omission footer cannot fit, an empty body is
     // the only representation that both honors the cap and avoids cutting a
     // semantic line in half.
-    if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
+    let Some(mut fit) = DigestFit::new(render, empty) else {
         return String::new();
-    }
+    };
 
     // Global context and totals are more useful than individual execution
     // detail, so admit those lines first. Oversized user-provided fields are
     // skipped as whole lines rather than sliced.
     for index in 0..base_lines.len() {
-        selection.base_lines[index] = true;
-        if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
-            selection.base_lines[index] = false;
-        }
+        fit.admit(|selection| &mut selection.base_lines[index], true);
     }
 
     // A job summary is atomic. Problem jobs are already first in `model.jobs`,
     // followed by job id, so stopping at the first non-fitting summary keeps a
     // deterministic priority prefix.
-    for index in 0..model.jobs.len() {
-        selection.job_schedules[index] = Some(true);
-        let fits_with_schedule =
-            digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_some();
-        if fits_with_schedule {
-            continue;
+    for (index, job) in model.jobs.iter().enumerate() {
+        let mut admit = |view| fit.admit(|selection| &mut selection.jobs[index], view);
+        let admitted = admit(JobView::Full)
+            || (job.latest.schedule_label.is_some() && admit(JobView::WithoutSchedule));
+        if !admitted {
+            break;
         }
-        if model.jobs[index].latest.schedule_label.is_some() {
-            selection.job_schedules[index] = Some(false);
-            if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap)
-                .is_some()
-            {
-                continue;
-            }
-        }
-        selection.job_schedules[index] = None;
-        break;
     }
 
-    for index in 0..model.problems.len() {
-        selection.problem_count = index + 1;
-        if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).is_none() {
-            selection.problem_count = index;
+    for count in 1..=model.problems.len() {
+        if !fit.admit(|selection| &mut selection.problem_count, count) {
             break;
         }
     }
 
     let all_problem_details_available =
         model.problems.len() as u64 == ctx.summary.problem_executions();
-    if all_problem_details_available && selection.problem_count == model.problems.len() {
-        for index in 0..model.successes.len() {
-            selection.success_count = index + 1;
-            if digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap)
-                .is_none()
-            {
-                selection.success_count = index;
+    if all_problem_details_available && fit.selection.problem_count == model.problems.len() {
+        for count in 1..=model.successes.len() {
+            if !fit.admit(|selection| &mut selection.success_count, count) {
                 break;
             }
         }
     }
 
-    digest_body_for_selection(ctx, &model, &base_lines, &selection, format, cap).unwrap_or_default()
+    fit.body
 }
 
 /// Embed title and description.
@@ -1110,6 +1130,153 @@ mod tests {
             discord.ends_with("omitted: 999999 job summaries, 8999999999 execution details"),
             "{discord}"
         );
+    }
+
+    fn email_body(ctx: &DigestMsgCtx<'_>, cap: usize) -> String {
+        digest_email_message(ctx, Some(cap)).1
+    }
+
+    /// A complete cohort of successful jobs, given as (id, schedule label).
+    fn jobs_only(jobs: &[(&str, Option<&str>)]) -> DigestSummary {
+        DigestSummary {
+            total_jobs: jobs.len() as u64,
+            job_summaries: jobs
+                .iter()
+                .map(|(job_id, schedule)| {
+                    let latest = latest("success", 0, None, *schedule);
+                    job(job_id, 1, counts(1, 0, 0, 0, 0), None, latest)
+                })
+                .collect(),
+            ..DigestSummary::default()
+        }
+    }
+
+    #[test]
+    fn digest_shows_the_footer_alone_when_nothing_else_fits() {
+        let summary = jobs_only(&[("a", None)]);
+        let footer = "omitted: 1 job summary";
+        assert_eq!(email_body(&digest_ctx(&summary), footer.len()), footer);
+    }
+
+    #[test]
+    fn digest_leaves_out_an_oversized_schedule() {
+        let label = "s".repeat(DIGEST_MAX_FIELD_CHARS + 1);
+        let summary = jobs_only(&[("a", Some(&label))]);
+        let ctx = digest_ctx(&summary);
+        for body in [
+            email_body(&ctx, usize::MAX),
+            discord_digest_description(&ctx, 4096),
+        ] {
+            assert!(body.contains("latest"), "{body}");
+            assert!(!body.contains("schedule"), "{body}");
+        }
+    }
+
+    #[test]
+    fn digest_drops_only_the_schedule_that_does_not_fit() {
+        let summary = jobs_only(&[("a", Some("first")), ("b", Some("second"))]);
+        let ctx = digest_ctx(&summary);
+        let full = email_body(&ctx, usize::MAX);
+        assert_eq!(
+            email_body(&ctx, full.chars().count() - 1),
+            full.replace("; schedule=second", "")
+        );
+    }
+
+    #[test]
+    fn digest_skips_only_the_base_line_that_does_not_fit() {
+        let host = "h".repeat(400);
+        let summary = jobs_only(&[("a", None)]);
+        let ctx = DigestMsgCtx {
+            recorded_host: &host,
+            ..digest_ctx(&summary)
+        };
+        let full = email_body(&ctx, usize::MAX);
+        let without_host = full.replace(&format!("host: {host}\n"), "");
+        assert_eq!(email_body(&ctx, without_host.chars().count()), without_host);
+    }
+
+    #[test]
+    fn digest_admits_jobs_before_problem_details() {
+        let summary = DigestSummary {
+            total_executions: 1,
+            statuses: counts(0, 1, 0, 0, 0),
+            problem_details: vec![detail("a", "1", "failure", 0, None)],
+            ..jobs_only(&[("a", None)])
+        };
+        let ctx = digest_ctx(&summary);
+        let full = email_body(&ctx, usize::MAX);
+        let body = email_body(&ctx, full.chars().count() - 1);
+        assert_eq!(digest_shown(&body, DigestFormat::Email), (1, 0), "{body}");
+        assert!(body.ends_with("\nomitted: 1 execution detail"), "{body}");
+    }
+
+    #[test]
+    fn digest_admits_nothing_after_a_job_or_problem_that_does_not_fit() {
+        // Without the long id, the cap has room for the entry after it.
+        let long = "a".repeat(400);
+        let jobs = jobs_only(&[(&long, None), ("b", None)]);
+        let executions = DigestSummary {
+            total_executions: 2,
+            statuses: counts(1, 1, 0, 0, 0),
+            problem_details: vec![detail(&long, "problem", "failure", 0, None)],
+            success_details: vec![detail("b", "success", "success", 0, None)],
+            ..DigestSummary::default()
+        };
+        for (summary, omitted) in [
+            (jobs, "statuses: none\nomitted: 2 job summaries"),
+            (
+                executions,
+                "statuses: success=1, failure=1\nomitted: 2 execution details",
+            ),
+        ] {
+            let ctx = digest_ctx(&summary);
+            let cap = email_body(&ctx, usize::MAX).chars().count() - long.len();
+            let body = email_body(&ctx, cap);
+            assert!(body.ends_with(omitted), "{body}");
+        }
+    }
+
+    #[test]
+    fn digest_details_shorter_than_the_footer_stop_at_the_first_misfit() {
+        // Epoch timestamps make a detail line shorter than the footer, so both
+        // details without a footer fit where one detail with a footer does not.
+        for (status, statuses) in [
+            ("failure", counts(0, 2, 0, 0, 0)),
+            ("success", counts(2, 0, 0, 0, 0)),
+        ] {
+            let details = vec![
+                detail("a", "1", status, 0, None),
+                detail("a", "2", status, 0, None),
+            ];
+            let mut summary = DigestSummary {
+                total_executions: 2,
+                statuses,
+                ..DigestSummary::default()
+            };
+            if status == "success" {
+                summary.success_details = details;
+            } else {
+                summary.problem_details = details;
+            }
+
+            // The complete digest is tried first, so it needs no footer room.
+            let ctx = digest_ctx(&summary);
+            let full = discord_digest_description(&ctx, 4096);
+            assert_eq!(digest_shown(&full, DigestFormat::Discord), (0, 2));
+            assert_eq!(discord_digest_description(&ctx, full.chars().count()), full);
+
+            // An identity line that does not fit rules the complete digest out.
+            let host = "h".repeat(400);
+            let ctx = DigestMsgCtx {
+                recorded_host: &host,
+                ..digest_ctx(&summary)
+            };
+            let identity = full.lines().next().unwrap().chars().count() + 1;
+            let body = discord_digest_description(&ctx, full.chars().count() - identity);
+            assert!(body.starts_with("**2 executions**"), "{body}");
+            assert!(body.ends_with("omitted: 2 execution details"), "{body}");
+        }
     }
 
     #[test]
