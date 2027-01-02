@@ -88,19 +88,38 @@ fn timeout_signals_whole_process_group() {
     );
 }
 
-/// Run `cmd` launched with SIGCHLD set to `action`, which survives exec. A
-/// wrapper that cannot see its child exit never returns, so the wait is bounded.
-fn output_with_sigchld(
-    mut cmd: std::process::Command,
-    action: libc::sighandler_t,
-) -> std::process::Output {
-    use std::os::unix::process::CommandExt;
+/// The signals whose action uatu, or the Rust runtime in it, changes.
+const CHANGED_SIGNALS: [libc::c_int; 5] = [
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGPIPE,
+    libc::SIGCHLD,
+];
+
+/// Launch `cmd` with only the signals in `ignored` ignored, which survives exec.
+fn ignore_only(cmd: &mut Command, ignored: &[libc::c_int]) {
+    let actions = CHANGED_SIGNALS.map(|sig| {
+        let ignore = ignored.contains(&sig);
+        (sig, if ignore { libc::SIG_IGN } else { libc::SIG_DFL })
+    });
     unsafe {
         cmd.pre_exec(move || {
-            libc::signal(libc::SIGCHLD, action);
+            for (sig, action) in actions {
+                libc::signal(sig, action);
+            }
             Ok(())
         });
     }
+}
+
+/// Run `cmd` launched with only the signals in `ignored` ignored. A wrapper
+/// that cannot see its child exit never returns, so the wait is bounded.
+fn output_with_ignored(
+    mut cmd: std::process::Command,
+    ignored: &[libc::c_int],
+) -> std::process::Output {
+    ignore_only(&mut cmd, ignored);
     let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -115,6 +134,14 @@ fn output_with_sigchld(
     let out = child.wait_with_output().unwrap();
     assert!(exited, "{cmd:?} did not return: {out:?}");
     out
+}
+
+/// A sandbox with a recorded run and one that can only run in passthrough:
+/// its state dir is a file, so state cannot be prepared.
+fn recorded_and_passthrough() -> [TestEnv; 2] {
+    let no_state = TestEnv::new();
+    std::fs::write(no_state.state_dir(), "x").unwrap();
+    [TestEnv::new(), no_state]
 }
 
 #[test]
@@ -140,7 +167,7 @@ fn ignored_sigchld_preserves_exit_codes() {
             (&["--env", "PATH=/nonexistent", "--", "command"], 127),
         ] {
             let args = [&["run"], args].concat();
-            let out = output_with_sigchld(env.cmd(&args), libc::SIG_IGN);
+            let out = output_with_ignored(env.cmd(&args), &[libc::SIGCHLD]);
             let err = String::from_utf8_lossy(&out.stderr);
             assert_eq!(out.status.code(), Some(expect), "{args:?}: {err}");
             assert_eq!(err.contains("running passthrough"), passthrough, "{err}");
@@ -150,35 +177,147 @@ fn ignored_sigchld_preserves_exit_codes() {
 }
 
 #[test]
-fn child_inherits_sigchld_action_of_the_launcher() {
-    const PRINT: &str = "grep SigIgn /proc/self/status";
-    let bare = |program: &str, args: &[&str]| {
-        let mut cmd = std::process::Command::new(program);
+fn child_inherits_the_signal_actions_of_the_launcher() {
+    const PRINT: &str = "grep -E ^Sig(Blk|Ign|Cgt) /proc/self/status";
+    let bare = |ignored: &[libc::c_int]| {
+        let mut args = PRINT.split(' ');
+        let mut cmd = std::process::Command::new(args.next().unwrap());
         cmd.args(args);
-        cmd
-    };
-    let sigchld_ignored = |cmd, action| {
-        let out = output_with_sigchld(cmd, action);
-        let text = String::from_utf8(out.stdout).unwrap();
-        let mask = text.strip_prefix("SigIgn:").expect("SigIgn line").trim();
-        u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGCHLD - 1)) != 0
+        let out = output_with_ignored(cmd, ignored);
+        String::from_utf8(out.stdout).unwrap()
     };
     let direct: Vec<&str> = PRINT.split(' ').collect();
-    let env = TestEnv::new();
-    let no_state = TestEnv::new();
-    std::fs::write(no_state.state_dir(), "x").unwrap();
+    let path = format!("PATH={}", std::env::var("PATH").unwrap());
+    let envs = recorded_and_passthrough();
 
-    for (action, expect) in [(libc::SIG_IGN, true), (libc::SIG_DFL, false)] {
-        // bash, because dash resets SIGCHLD for its own children.
-        for cmd in [bare(direct[0], &direct[1..]), bare("bash", &["-c", PRINT])] {
-            assert_eq!(sigchld_ignored(cmd, action), expect, "bare command");
+    let mut cases: Vec<Vec<libc::c_int>> = CHANGED_SIGNALS.iter().map(|&sig| vec![sig]).collect();
+    cases.push(vec![]);
+    cases.push(CHANGED_SIGNALS.to_vec());
+    for ignored in cases {
+        let expect = bare(&ignored);
+        let line = expect.lines().find(|l| l.starts_with("SigIgn:")).unwrap();
+        let mask = u64::from_str_radix(line["SigIgn:".len()..].trim(), 16).unwrap();
+        for sig in CHANGED_SIGNALS {
+            let bit = mask & (1 << (sig - 1)) != 0;
+            assert_eq!(bit, ignored.contains(&sig), "bare: {sig} in {ignored:?}");
         }
-        for env in [&env, &no_state] {
-            let run_direct = [&["run", "--"], &direct[..]].concat();
-            for args in [&run_direct[..], &["run", "--shell", "--", PRINT]] {
-                let mut cmd = env.cmd(args);
+        for env in &envs {
+            for args in [
+                [&["run", "--"], &direct[..]].concat(),
+                // An overridden PATH makes std fork, with or without a hook.
+                [&["run", "--env", &path, "--"], &direct[..]].concat(),
+                // The shell is bash, because dash resets SIGCHLD for its own
+                // children.
+                vec![
+                    "run",
+                    "--shell",
+                    "--",
+                    "grep -E '^Sig(Blk|Ign|Cgt)' /proc/self/status",
+                ],
+            ] {
+                let mut cmd = env.cmd(&args);
                 cmd.env("SHELL", "bash");
-                assert_eq!(sigchld_ignored(cmd, action), expect, "{args:?}");
+                let out = output_with_ignored(cmd, &ignored);
+                let got = String::from_utf8(out.stdout).unwrap();
+                assert_eq!(got, expect, "{args:?}, ignored: {ignored:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn signal_ignored_at_start_does_not_end_the_run() {
+    use libc::{SIGHUP, SIGINT, SIGTERM};
+    for env in recorded_and_passthrough() {
+        for sent in [SIGHUP, SIGINT, SIGTERM] {
+            // Another ignored signal must not protect the run from this one.
+            let other = if sent == SIGHUP { SIGINT } else { SIGHUP };
+            for (ignored, sleep, expect) in [(sent, "0.4", 7), (other, "30", 128 + SIGTERM)] {
+                // Ends in 7, unless the wrapper reacts and TERMs the job.
+                let script = format!("kill -{sent} $PPID; sleep {sleep}; exit 7");
+                let args = ["run", "--", "sh", "-c", &script];
+                let out = output_with_ignored(env.cmd(&args), &[ignored]);
+                let context = format!("sent {sent}, ignored {ignored:?}: {out:?}");
+                assert_eq!(out.status.code(), Some(expect), "{context}");
+            }
+        }
+    }
+}
+
+/// Make socketpair(2) fail with `errno` in `cmd`, as a sandbox can.
+fn deny_socketpair(cmd: &mut std::process::Command, errno: libc::c_int) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        // The first word of the filter's input is the system call number.
+        let filter = [
+            libc::BPF_STMT((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
+            libc::BPF_JUMP(
+                (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                libc::SYS_socketpair as u32,
+                0,
+                1,
+            ),
+            libc::BPF_STMT(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ERRNO | errno as u32,
+            ),
+            libc::BPF_STMT(
+                (libc::BPF_RET | libc::BPF_K) as u16,
+                libc::SECCOMP_RET_ALLOW,
+            ),
+        ];
+        cmd.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Warned after the job was started without the hook that restores the signals.
+const LOST: &str = "cannot pass an ignored SIGCHLD or SIGPIPE on to the job";
+
+#[test]
+fn job_starts_where_ignored_signals_cannot_be_passed_on() {
+    for env in recorded_and_passthrough() {
+        let not_executable = env.dir.path().join("not-executable");
+        std::fs::write(&not_executable, "").unwrap();
+        for (args, expect) in [
+            (&["run", "--", "sh", "-c", "echo ran; exit 7"][..], 7),
+            (&["run", "--shell", "--", "echo ran; exit 7"], 7),
+            (&["run", "--", "/nonexistent/command"], 127),
+            (&["run", "--", not_executable.to_str().unwrap()], 126),
+        ] {
+            let start_error = |err: &str| {
+                let line = err.lines().find(|l| l.contains("cannot start command"));
+                line.map(str::to_string)
+            };
+            let normal = output_with_ignored(env.cmd(args), &[]);
+            let normal_err = String::from_utf8_lossy(&normal.stderr);
+            // An ignored SIGHUP is inherited without a hook, so nothing is lost.
+            // EACCES is also what a command that is not executable gives.
+            for (sig, errno, lost) in [
+                (libc::SIGCHLD, libc::EACCES, true),
+                (libc::SIGPIPE, libc::EACCES, true),
+                (libc::SIGPIPE, libc::ENOSYS, true),
+                (libc::SIGHUP, libc::EACCES, false),
+            ] {
+                let mut denied = env.cmd(args);
+                deny_socketpair(&mut denied, errno);
+                let out = output_with_ignored(denied, &[sig]);
+                let err = String::from_utf8_lossy(&out.stderr);
+                let context = format!("{args:?}, {sig}, errno {errno}: {err}");
+                assert_eq!(out.status.code(), Some(expect), "{context}");
+                assert_eq!(out.stdout, normal.stdout, "ran once: {context}");
+                assert_eq!(start_error(&err), start_error(&normal_err), "{context}");
+                assert_eq!(err.contains(LOST), lost && expect == 7, "{context}");
             }
         }
     }
@@ -1128,14 +1267,15 @@ fn seqpacket_pair() -> (std::fs::File, OwnedFd) {
     (reader.into(), writer)
 }
 
+fn pipe_without_reader() -> std::io::PipeWriter {
+    let (_, writer) = std::io::pipe().unwrap();
+    // The fork of another test can hold a copy of the reader until its exec.
+    wait_for_event(&writer, libc::POLLERR);
+    writer
+}
+
 #[test]
 fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
-    let no_reader = || {
-        let (_, writer) = std::io::pipe().unwrap();
-        // The fork of another test can hold a copy of the reader until its exec.
-        wait_for_event(&writer, libc::POLLERR);
-        writer
-    };
     for (script, expected) in [
         ("echo x; exit 5", 128 + libc::SIGPIPE),
         ("trap '' PIPE; echo x || exit 7; exit 5", 7),
@@ -1151,15 +1291,44 @@ fn job_without_an_output_reader_fails_at_its_first_write_like_bare_cron() {
             for mut cmd in [bare, wrapped] {
                 cmd.stdout(Stdio::null()).stderr(Stdio::null());
                 if stderr {
-                    cmd.stderr(no_reader());
+                    cmd.stderr(pipe_without_reader());
                 } else {
-                    cmd.stdout(no_reader());
+                    cmd.stdout(pipe_without_reader());
                 }
                 assert_eq!(shell_code(cmd.status().unwrap()), expected, "{cmd:?}");
             }
             assert_eq!(env.latest_run()["detached_children"], false, "{script}");
         }
     }
+}
+
+#[test]
+fn second_attempt_to_start_the_job_sets_up_the_same_output() {
+    let env = TestEnv::new();
+    let retried = |args: &[&str], stdout: Stdio| {
+        let mut cmd = env.cmd(args);
+        ignore_only(&mut cmd, &[libc::SIGCHLD]);
+        deny_socketpair(&mut cmd, libc::EACCES);
+        let out = cmd.stdout(stdout).stderr(Stdio::piped()).output().unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains(LOST), "{err}");
+        (shell_code(out.status), out.stdout, err)
+    };
+
+    let (code, stdout, _) = retried(&["run", "--shell", "--", "echo x; exit 5"], Stdio::piped());
+    assert_eq!((code, &stdout[..]), (5, &b"x\n"[..]));
+    assert_eq!(env.latest_run()["stdout"]["bytes_total"], 2, "captured");
+
+    // The exit code alone could be right by chance: uatu ends a pipe of its own
+    // soon after the start too. So the job names the pipe that it writes to.
+    let writer = pipe_without_reader();
+    let link = format!("/proc/self/fd/{}", writer.as_raw_fd());
+    let pipe = std::fs::read_link(link).unwrap();
+    let script = "pipe=$(readlink /proc/$$/fd/1); echo $pipe >&2; echo x; exit 5";
+    let (code, _, err) = retried(&["run", "--shell", "--", script], writer.into());
+    assert_eq!(code, 128 + libc::SIGPIPE, "{err}");
+    assert!(err.contains(pipe.to_str().unwrap()), "not {pipe:?}: {err}");
+    assert_eq!(env.latest_run()["stdout"]["bytes_total"], 0);
 }
 
 /// uatu's warning about lost output, as the only line on its stderr.

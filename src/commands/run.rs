@@ -106,7 +106,7 @@ impl CapturePlan {
 }
 
 pub fn cmd_run(args: RunArgs) -> i32 {
-    let sigchld_ignored = reset_sigchld();
+    let to_restore = ignored_signals_to_restore();
 
     // ----- config (lenient) -----
     let loaded = config::load_runtime(args.state.config.as_deref());
@@ -190,7 +190,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             warn(format_args!(
                 "{e}; running passthrough (no history, capture, queue, or pruning)"
             ));
-            return run_passthrough(&args.cmd, mode, &eff, sigchld_ignored);
+            return run_passthrough(&args.cmd, mode, &eff, &to_restore);
         }
     };
     let State { paths, db, oplog } = &state;
@@ -237,7 +237,8 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     }
 
     // Installed before the run row and the child: from the moment a run is
-    // observable, SIGTERM/SIGINT/SIGHUP get the orderly TERM-then-KILL path.
+    // observable, SIGTERM/SIGINT/SIGHUP get the orderly TERM-then-KILL path,
+    // unless they were ignored at start.
     let signals = install_signals();
 
     // ----- record run start (liveness identity) -----
@@ -311,13 +312,16 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             None
         }
     };
-    let mut command = build_command(&args.cmd, mode, &eff, sigchld_ignored);
-    if pumps.is_some() {
+    let build = || {
+        let mut command = build_command(&args.cmd, mode, &eff);
+        if pumps.is_some() {
+            command
+                .stdout(job_stdio(libc::STDOUT_FILENO))
+                .stderr(job_stdio(libc::STDERR_FILENO));
+        }
         command
-            .stdout(job_stdio(libc::STDOUT_FILENO))
-            .stderr(job_stdio(libc::STDERR_FILENO));
-    }
-    let mut child = match command.spawn() {
+    };
+    let mut child = match spawn_child(build, &to_restore) {
         Ok(c) => c,
         Err(e) => {
             return run.finish_start_failure(
@@ -487,14 +491,14 @@ fn run_passthrough(
     cmd: &[OsString],
     mode: ExecMode,
     eff: &Effective,
-    sigchld_ignored: bool,
+    to_restore: &[libc::c_int],
 ) -> i32 {
     if let Some(msg) = missing_cwd(eff) {
         error(msg);
         return EXIT_INTERNAL;
     }
     let signals = install_signals();
-    let mut child = match build_command(cmd, mode, eff, sigchld_ignored).spawn() {
+    let mut child = match spawn_child(|| build_command(cmd, mode, eff), to_restore) {
         Ok(c) => c,
         Err(e) => {
             error(format_args!("cannot start command: {e}"));
@@ -521,12 +525,7 @@ fn spawn_error_exit_code(e: &std::io::Error) -> i32 {
 }
 
 /// The child's command with inherited stdio, in its own process group.
-fn build_command(
-    cmd: &[OsString],
-    mode: ExecMode,
-    eff: &Effective,
-    sigchld_ignored: bool,
-) -> Command {
+fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     let mut command = match mode {
         ExecMode::Shell => {
             // `$SHELL -c`, NOT `-l` — login shells diverge from cron.
@@ -549,30 +548,87 @@ fn build_command(
     // Only adds/overrides; the rest of the environment is inherited untouched.
     command.envs(&eff.env);
     command.process_group(0); // signal fanout to the whole job
-    if sigchld_ignored {
-        // Runs between fork and exec, where signal(2) is safe to call. Only
-        // when needed: any hook makes std fork instead of using posix_spawn.
-        unsafe {
-            command.pre_exec(|| {
-                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
-                Ok(())
-            });
-        }
-    }
     command
 }
 
-/// Set SIGCHLD to its default action and return whether it was ignored. An
-/// ignored SIGCHLD survives exec, and with it the kernel reaps the child
-/// itself, so its exit status is lost. The child must still inherit it
-/// ignored, as it does without the wrapper: see `build_command`.
-fn reset_sigchld() -> bool {
-    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_IGN }
+/// Start the child with the signals in `to_restore` ignored. That takes a
+/// hook, and any hook makes std fork instead of using posix_spawn, so there is
+/// none when the list is empty. A hook cannot be removed from a command, so a
+/// second attempt without it calls `build` again.
+fn spawn_child(build: impl Fn() -> Command, to_restore: &[libc::c_int]) -> std::io::Result<Child> {
+    let mut command = build();
+    if to_restore.is_empty() {
+        return command.spawn();
+    }
+    let signals = to_restore.to_vec();
+    // Runs between fork and exec, where signal(2) is safe to call.
+    unsafe {
+        command.pre_exec(move || {
+            for &sig in &signals {
+                libc::signal(sig, libc::SIG_IGN);
+            }
+            Ok(())
+        });
+    }
+    command.spawn().or_else(|e| {
+        // An error means that the job did not run. std's fork path needs a
+        // socketpair, which a sandbox can deny; posix_spawn does not. If the
+        // command itself is at fault, this fails with the same error.
+        let child = build().spawn()?;
+        warn(format_args!(
+            "cannot pass an ignored SIGCHLD or SIGPIPE on to the job: {e}"
+        ));
+        Ok(child)
+    })
 }
 
+/// The signals that were ignored at start, and that the child inherits ignored
+/// (as it does without the wrapper) only if `spawn_child` restores them. Any
+/// other ignored signal is left alone and survives exec.
+///
+/// SIGCHLD is set to its default action here: while it is ignored, the kernel
+/// reaps the child itself and its exit status is lost. SIGPIPE is set to its
+/// default action in the child by std.
+fn ignored_signals_to_restore() -> Vec<libc::c_int> {
+    let mut signals = Vec::new();
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_IGN {
+        signals.push(libc::SIGCHLD);
+    }
+    if SIGPIPE_IGNORED.load(Ordering::Relaxed) {
+        signals.push(libc::SIGPIPE);
+    }
+    signals
+}
+
+/// Whether SIGPIPE was ignored at start. The Rust runtime ignores it before
+/// `main`, so the libc has to call `READ_SIGPIPE` earlier than that.
+static SIGPIPE_IGNORED: AtomicBool = AtomicBool::new(false);
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static READ_SIGPIPE: extern "C" fn() = {
+    extern "C" fn read_sigpipe() {
+        SIGPIPE_IGNORED.store(is_ignored(libc::SIGPIPE), Ordering::Relaxed);
+    }
+    read_sigpipe
+};
+
+fn is_ignored(sig: libc::c_int) -> bool {
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(sig, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Handle the signals that end a run. One that was ignored at start (`nohup`,
+/// `&` in a script) would not end the bare job either, and stays ignored.
 fn install_signals() -> Option<Signals> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-    match Signals::new([SIGTERM, SIGINT, SIGHUP]) {
+    let handled = [SIGTERM, SIGINT, SIGHUP]
+        .into_iter()
+        .filter(|&sig| !is_ignored(sig));
+    match Signals::new(handled) {
         Ok(signals) => Some(signals),
         Err(e) => {
             warn(format_args!("cannot install signal handlers: {e}"));
