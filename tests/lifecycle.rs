@@ -641,9 +641,11 @@ fn long_run_alert_fires_once_mid_run() {
     );
     // Delivered mid-run, not after: the run took 1s, the alert came at ~300ms.
     let db = env.db();
-    let row = &db
+    let deliveries = db
         .deliveries_for_run(run["run_id"].as_str().unwrap())
-        .unwrap()[0];
+        .unwrap();
+    assert_eq!(deliveries.len(), 1, "not queued again after the child");
+    let row = &deliveries[0];
     assert_eq!(row.event, "long_run");
     assert_eq!(row.state, uatu::db::DeliveryState::Delivered);
     let delivered = row.delivered_ms.unwrap();
@@ -651,6 +653,88 @@ fn long_run_alert_fires_once_mid_run() {
         delivered - row.created_ms < 700,
         "sent at detection time, not run end"
     );
+}
+
+#[test]
+fn long_run_alert_does_not_fire_before_the_expected_duration() {
+    let server = FakeDiscord::start(vec![]);
+    let env = TestEnv::new();
+    env.write_config(&discord_config(&server.url(), r#"["long_run"]"#));
+    let args = ["run", "--expected-duration", "1m", "--", "sleep", "0.2"];
+    assert_eq!(env.run_code(&args).0, 0);
+    let run = env.latest_run();
+    assert_eq!(run["long_run_fired"], false);
+    let run_id = run["run_id"].as_str().unwrap();
+    assert!(env.db().deliveries_for_run(run_id).unwrap().is_empty());
+}
+
+#[test]
+fn timeout_wins_over_a_long_run_alert_due_at_the_same_time() {
+    let env = TestEnv::new();
+    // Both are due by the first poll, 50ms after the start.
+    let (code, _, _) = env.run_code(&[
+        "run",
+        "--timeout",
+        "1ms",
+        "--expected-duration",
+        "1ms",
+        "--",
+        "sleep",
+        "10",
+    ]);
+    assert_eq!(code, 124);
+    let run = env.latest_run();
+    assert_eq!(run["status"], "timeout");
+    assert_eq!(run["long_run_fired"], false);
+}
+
+#[test]
+fn long_run_without_a_reporter_marks_the_run_and_still_sends_its_result() {
+    let server = FakeDiscord::start(vec![]);
+    let env = TestEnv::new();
+    let mut config = discord_config(&server.url(), r#"["failure"]"#);
+    config.push_str("events = [\"failure\"]\n");
+    env.write_config(&config);
+    let (code, _, _) = env.run_code(&[
+        "run",
+        "--expected-duration",
+        "50ms",
+        "--",
+        "sh",
+        "-c",
+        "sleep 0.4; exit 3",
+    ]);
+    assert_eq!(code, 3);
+    let run = env.latest_run();
+    assert_eq!(run["long_run_fired"], true);
+    let deliveries = env
+        .db()
+        .deliveries_for_run(run["run_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].event, "failure");
+    assert_eq!(deliveries[0].state, uatu::db::DeliveryState::Delivered);
+    let oplog = std::fs::read_to_string(env.state_dir().join("uatu.jsonl")).unwrap();
+    assert_eq!(oplog.matches("long_run_detected").count(), 1, "{oplog}");
+}
+
+#[test]
+fn unfinished_long_run_sender_does_not_delay_the_exit() {
+    let server = FakeDiscord::start(vec![common::Behavior::Hang(Duration::from_secs(8))]);
+    let env = TestEnv::new();
+    env.write_config(&discord_config(&server.url(), r#"["long_run"]"#));
+    let started = Instant::now();
+    let args = ["run", "--expected-duration", "50ms", "--", "sleep", "0.5"];
+    assert_eq!(env.run_code(&args).0, 0);
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+    let run = env.sql().query_row(
+        "SELECT r.long_run_fired, d.event, d.state FROM runs r JOIN deliveries d USING (run_id)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    );
+    let run: (bool, String, String) = run.unwrap();
+    assert_eq!(run, (true, "long_run".into(), "sending".into()));
 }
 
 #[test]
