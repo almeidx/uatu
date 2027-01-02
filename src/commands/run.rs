@@ -106,6 +106,8 @@ impl CapturePlan {
 }
 
 pub fn cmd_run(args: RunArgs) -> i32 {
+    let sigchld_ignored = reset_sigchld();
+
     // ----- config (lenient) -----
     let loaded = config::load_runtime(args.state.config.as_deref());
     let cfg = &loaded.config;
@@ -188,7 +190,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             warn(format_args!(
                 "{e}; running passthrough (no history, capture, queue, or pruning)"
             ));
-            return run_passthrough(&args.cmd, mode, &eff);
+            return run_passthrough(&args.cmd, mode, &eff, sigchld_ignored);
         }
     };
     let State { paths, db, oplog } = &state;
@@ -309,7 +311,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             None
         }
     };
-    let mut command = build_command(&args.cmd, mode, &eff);
+    let mut command = build_command(&args.cmd, mode, &eff, sigchld_ignored);
     if pumps.is_some() {
         command
             .stdout(job_stdio(libc::STDOUT_FILENO))
@@ -481,13 +483,18 @@ pub fn cmd_run(args: RunArgs) -> i32 {
 
 /// State unavailable: still run the child faithfully, observing
 /// nothing.
-fn run_passthrough(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> i32 {
+fn run_passthrough(
+    cmd: &[OsString],
+    mode: ExecMode,
+    eff: &Effective,
+    sigchld_ignored: bool,
+) -> i32 {
     if let Some(msg) = missing_cwd(eff) {
         error(msg);
         return EXIT_INTERNAL;
     }
     let signals = install_signals();
-    let mut child = match build_command(cmd, mode, eff).spawn() {
+    let mut child = match build_command(cmd, mode, eff, sigchld_ignored).spawn() {
         Ok(c) => c,
         Err(e) => {
             error(format_args!("cannot start command: {e}"));
@@ -514,7 +521,12 @@ fn spawn_error_exit_code(e: &std::io::Error) -> i32 {
 }
 
 /// The child's command with inherited stdio, in its own process group.
-fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
+fn build_command(
+    cmd: &[OsString],
+    mode: ExecMode,
+    eff: &Effective,
+    sigchld_ignored: bool,
+) -> Command {
     let mut command = match mode {
         ExecMode::Shell => {
             // `$SHELL -c`, NOT `-l` — login shells diverge from cron.
@@ -537,7 +549,25 @@ fn build_command(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> Command {
     // Only adds/overrides; the rest of the environment is inherited untouched.
     command.envs(&eff.env);
     command.process_group(0); // signal fanout to the whole job
+    if sigchld_ignored {
+        // Runs between fork and exec, where signal(2) is safe to call. Only
+        // when needed: any hook makes std fork instead of using posix_spawn.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
     command
+}
+
+/// Set SIGCHLD to its default action and return whether it was ignored. An
+/// ignored SIGCHLD survives exec, and with it the kernel reaps the child
+/// itself, so its exit status is lost. The child must still inherit it
+/// ignored, as it does without the wrapper: see `build_command`.
+fn reset_sigchld() -> bool {
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) == libc::SIG_IGN }
 }
 
 fn install_signals() -> Option<Signals> {
