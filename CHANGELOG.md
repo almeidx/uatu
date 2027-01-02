@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.1.1] - 2027-01-02
+
+- ci: run a job with the release binary
+- fix: do not crash on a uatu message in the x86_64 release build
+
+
 ## [1.1.0] - 2027-01-02
 
 - fix: be strict about state and output while the config is broken (#124)
