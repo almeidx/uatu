@@ -568,14 +568,14 @@ fn long_run_with_invalid_redaction_is_marked_but_alerts_nothing() {
 }
 
 #[test]
-fn invalid_toml_still_runs_local_only() {
+fn invalid_toml_still_runs_metadata_only() {
     let env = TestEnv::new();
     env.write_config("this is { not toml ===");
     let (code, out, err) = env.run_code(&["run", "--", "echo", "ok"]);
     assert_eq!(code, 0);
     assert_eq!(out, "ok\n");
     assert!(
-        err.contains("invalid TOML") || err.contains("local-only"),
+        err.contains("invalid TOML") && err.contains("metadata-only"),
         "{err}"
     );
     assert_eq!(env.latest_run()["status"], "success");

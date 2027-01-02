@@ -141,11 +141,12 @@ quotes the line or value that is wrong. Runtime messages do not, because they
 end up in cron mail and in the log.
 
 When the file cannot be read or parsed, `uatu run` warns and runs the job
-without alerts. `uatu flush` and `uatu prune` do nothing and fail until it is
-repaired. The same goes for a default location that uatu cannot look into, or
-where `uatu.toml` or its directory `uatu` is a dangling symlink, unless the
-other location has a usable file. If you want no config in that case, pass
-`--config /dev/null`.
+without alerts. It records the run, but not its output or command line, because
+the redaction rules are unknown. `uatu flush` and `uatu prune` do nothing and
+fail until it is repaired. The same goes for a default location that uatu cannot
+look into, or where `uatu.toml` or its directory `uatu` is a dangling symlink,
+unless the other location has a usable file. If you want no config in that case,
+pass `--config /dev/null`.
 
 ```toml
 [notify]
@@ -199,8 +200,8 @@ skipped when free space is below `min_free_bytes` (default 100MB).
 
 Runs are kept for 30 days and captured output up to 1 GB, oldest removed
 first. Pruning runs from `uatu flush` or `uatu prune [--dry-run]`. While a value
-in `[retention]` is invalid, both do nothing and fail, so `flush` does not send
-queued alerts either.
+in `[retention]` or `[global]` is invalid, both do nothing and fail, so `flush`
+does not send queued alerts either.
 
 ## Redaction
 
@@ -209,8 +210,9 @@ are removed from everything uatu stores or sends: captured output, the
 recorded command line, the log, and notifications. Environment variable
 values are never stored. Passthrough to cron is not redacted.
 
-Rules match within a single line. If the redaction config is invalid the job
-still runs, but capture and alerts are disabled for that run.
+Rules match within a single line. If the redaction config is invalid or the
+config file is unusable, the job still runs, but capture and alerts are disabled
+for that run and its command line is not recorded.
 
 ## State
 

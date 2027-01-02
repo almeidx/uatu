@@ -595,13 +595,15 @@ pub struct LoadOutcome {
     pub config: Config,
     /// Non-fatal problems: unknown keys, per-table parse fallbacks, etc.
     pub warnings: Vec<String>,
-    /// Whole-file TOML syntax failure → run local-only with defaults.
+    /// The whole file is unusable → metadata-only mode with defaults, because
+    /// its redaction rules are unknown.
     pub invalid: Option<String>,
     /// The [redaction] table failed to parse → metadata-only mode.
     pub redaction_invalid: Option<String>,
-    /// The [retention] table failed to parse → nothing may be pruned. Also in
-    /// `warnings`, for the commands that go on with the default retention.
-    pub retention_invalid: Option<String>,
+    /// The [global] or the [retention] table failed to parse → nothing may be
+    /// flushed or pruned. Also in `warnings`, for the commands that go on with
+    /// the defaults.
+    pub state_config_invalid: Option<String>,
 }
 
 impl LoadOutcome {
@@ -800,7 +802,7 @@ pub fn default_config_target() -> PathBuf {
 }
 
 /// Lenient runtime load: no file → configless; a file that cannot be read or is
-/// not TOML → local-only; per-table type errors → that table falls back to
+/// not TOML → metadata-only; per-table type errors → that table falls back to
 /// defaults with a warning; unknown keys → warnings.
 pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let mut out = LoadOutcome {
@@ -809,7 +811,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         warnings: Vec::new(),
         invalid: None,
         redaction_invalid: None,
-        retention_invalid: None,
+        state_config_invalid: None,
     };
     let Some(path) = resolve_config_path(cli) else {
         return out;
@@ -837,7 +839,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     out.config = parsed.config;
     out.warnings = parsed.warnings;
     out.redaction_invalid = parsed.redaction_invalid;
-    out.retention_invalid = parsed.retention_invalid;
+    out.state_config_invalid = parsed.state_config_invalid;
     out
 }
 
@@ -897,8 +899,9 @@ pub struct Parsed {
     pub warnings: Vec<String>,
     /// The [redaction] table failed to parse → metadata-only mode.
     pub redaction_invalid: Option<String>,
-    /// The [retention] table failed to parse. Also in `warnings`.
-    pub retention_invalid: Option<String>,
+    /// The [global] or the [retention] table failed to parse; the first one if
+    /// both did. Also in `warnings`.
+    pub state_config_invalid: Option<String>,
 }
 
 /// Collects one document's findings while its tables are read.
@@ -908,6 +911,8 @@ struct Findings {
     quote_values: bool,
     unknown: Vec<String>,
     problems: Vec<String>,
+    /// For [`Parsed::state_config_invalid`].
+    state_config_invalid: Option<String>,
 }
 
 impl Findings {
@@ -943,10 +948,17 @@ impl Findings {
             None => T::default(),
             Some(Ok(t)) => t,
             Some(Err(e)) => {
+                let e = self.explain(&e);
                 self.problems.push(format!(
-                    "config table [{key}] is invalid and was ignored: {}",
-                    self.explain(&e)
+                    "config table [{key}] is invalid and was ignored: {e}"
                 ));
+                // The defaults mean another state directory, or a retention
+                // that deletes runs the user wants to keep. The commands that
+                // change state must be able to tell them from configured ones.
+                if matches!(key, "global" | "retention") {
+                    self.state_config_invalid
+                        .get_or_insert(format!("config table [{key}] is invalid: {e}"));
+                }
                 T::default()
             }
         }
@@ -1014,23 +1026,10 @@ fn read_document(doc: &toml::Value, quote_values: bool) -> Parsed {
 
     let mut config = Config {
         global: found.section(root, "global"),
+        retention: found.section(root, "retention"),
+        log: found.section(root, "log"),
         ..Config::default()
     };
-    // The default retention can delete runs that the user wants to keep, so
-    // the commands that prune must be able to tell it from a configured one.
-    let mut retention_invalid = None;
-    match root.get("retention").map(|v| found.entry(v, "retention")) {
-        None => {}
-        Some(Ok(r)) => config.retention = r,
-        Some(Err(e)) => {
-            let e = found.explain(&e);
-            found.problems.push(format!(
-                "config table [retention] is invalid and was ignored: {e}"
-            ));
-            retention_invalid = Some(format!("config table [retention] is invalid: {e}"));
-        }
-    }
-    config.log = found.section(root, "log");
     // [redaction] is security-relevant: a type error here must not silently
     // fall back to "no redaction" — it forces metadata-only mode instead.
     let mut redaction_invalid = None;
@@ -1078,7 +1077,7 @@ fn read_document(doc: &toml::Value, quote_values: bool) -> Parsed {
         config,
         warnings,
         redaction_invalid,
-        retention_invalid,
+        state_config_invalid: found.state_config_invalid,
     }
 }
 
@@ -1614,7 +1613,7 @@ digest = "off"
             let loaded = load_runtime(Some(&path));
             let mut said = loaded.warnings.join("\n");
             said.extend(loaded.redactor().err());
-            said.extend(loaded.retention_invalid);
+            said.extend(loaded.state_config_invalid);
             said.extend(loaded.invalid);
             explained += usize::from(!said.is_empty());
             let shown = shown.iter().map(String::as_str);

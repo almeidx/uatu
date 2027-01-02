@@ -118,8 +118,9 @@ impl StateArgs {
     /// Load config (reporting its problems on stderr) and open state. Unlike
     /// `run`, these commands fail when state is unavailable. They also fail,
     /// before touching any state, when the config file is unusable or its
-    /// [retention] table is invalid: acting on the defaults would drop alerts
-    /// and runs that the file says to keep.
+    /// [global] or [retention] table is invalid: acting on the defaults would
+    /// drop alerts and runs that the file says to keep, or work on another
+    /// state directory than the one it names.
     pub fn open(&self) -> Result<Opened, String> {
         self.open_reporting(|problem| warn(problem))
     }
@@ -134,8 +135,8 @@ impl StateArgs {
 
     fn open_reporting(&self, report: impl Fn(&str)) -> Result<Opened, String> {
         let loaded = config::load_runtime(self.config.as_deref());
-        let invalid_retention = loaded.retention_invalid.as_ref();
-        if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
+        let invalid_table = loaded.state_config_invalid.as_ref();
+        if let Some(e) = loaded.invalid.as_ref().or(invalid_table) {
             let path = loaded.path.unwrap_or_default();
             return Err(format!(
                 "{e}; nothing was done, see `uatu config validate --config={}`",

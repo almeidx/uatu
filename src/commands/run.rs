@@ -112,11 +112,13 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     let loaded = config::load_runtime(args.state.config.as_deref());
     let cfg = &loaded.config;
     if let Some(err) = &loaded.invalid {
-        warn(format_args!("{err}; running local-only"));
+        warn(format_args!(
+            "{err}; running metadata-only (capture and reporters disabled)"
+        ));
     }
     loaded.warnings.iter().for_each(warn);
 
-    // ----- redaction: invalid → metadata-only, reporters disabled -----
+    // ----- redaction: rules unknown → metadata-only, reporters disabled -----
     let (redactor, redaction_invalid) = match loaded.redactor() {
         Ok(r) => (r, None),
         Err(e) => (Redactor::empty(), Some(e)),
@@ -127,7 +129,8 @@ pub fn cmd_run(args: RunArgs) -> i32 {
             "invalid redaction config: {e}; running metadata-only (capture and reporters disabled)"
         ));
     }
-    let metadata_only = redaction_invalid.is_some();
+    // An unusable file may hold redaction rules that nobody can read.
+    let metadata_only = loaded.invalid.is_some() || redaction_invalid.is_some();
 
     let mode = if args.shell {
         ExecMode::Shell
@@ -284,7 +287,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         run_id: &run_id,
         job_id: &job_id,
         record,
-        reporters_enabled: !metadata_only && loaded.invalid.is_none(),
+        reporters_enabled: !metadata_only,
         long_run_implied: args.expected_duration.is_some(),
     };
     oplog.info(
@@ -1145,7 +1148,7 @@ struct Observed<'a> {
     run_id: &'a str,
     job_id: &'a str,
     record: Record,
-    /// False in metadata-only mode and under an unusable config file.
+    /// False in metadata-only mode.
     reporters_enabled: bool,
     /// `--expected-duration` on the command line asks for the long_run alert
     /// even when the job's events do not list it.
