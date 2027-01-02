@@ -1,8 +1,10 @@
 //! Stale-run reconciliation and orphaned-delivery requeue.
 //!
 //! Inspecting commands call this and only ENQUEUE events; delivery happens in
-//! `run` and `flush` exclusively. `Err` means the
-//! state could not be listed; a row that cannot be updated is skipped.
+//! `run` and `flush` exclusively. A run is marked stale only once, so callers
+//! must not pass the defaults that stand in for an unusable config file: the
+//! alert would be lost. `Err` means the state could not be listed; a row that
+//! cannot be updated is skipped.
 
 use crate::config::Config;
 use crate::db::{Db, RunStatus, StateError};

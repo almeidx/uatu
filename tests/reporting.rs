@@ -4,6 +4,7 @@
 mod common;
 
 use common::{Behavior, FakeDiscord, FakeSmtp, TestEnv};
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 fn discord_config(url: &str, events: &str) -> String {
@@ -1318,6 +1319,249 @@ fn flush_waits_for_lock_then_does_the_work() {
     );
 }
 
+/// Run `check` under each way an existing config file can be unusable, then
+/// restore `config`.
+fn under_unusable_config(env: &TestEnv, config: &str, check: impl Fn()) {
+    let path = env.config_path();
+    env.write_config(&format!("{config}\npassword = \"sekrit\n"));
+    check();
+    env.write_config(config);
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o000)).unwrap();
+    // Root reads the file anyway: there is nothing to check then.
+    if std::fs::read(&path).is_err() {
+        check();
+    }
+    std::fs::set_permissions(&path, PermissionsExt::from_mode(0o600)).unwrap();
+}
+
+/// `flush` and `prune` refuse: state is left alone (`assert_untouched`), exit
+/// code 1 and one stderr line naming the file, which is returned.
+fn assert_refused(env: &TestEnv, args: &[&str], assert_untouched: impl Fn()) -> String {
+    let (code, out, err) = env.run_code(args);
+    assert_untouched();
+    assert_eq!(code, 1, "{args:?}: {err}");
+    assert_eq!(out, "", "{args:?}");
+    assert_eq!(err.lines().count(), 1, "{args:?}: {err}");
+    assert!(err.starts_with("uatu: error: "), "{args:?}: {err}");
+    assert!(
+        err.contains(env.config_path().to_str().unwrap()),
+        "{args:?}: {err}"
+    );
+    assert!(!err.contains("sekrit"), "{args:?} quotes the file: {err}");
+    err
+}
+
+fn age_all_runs_40_days(env: &TestEnv) {
+    env.sql()
+        .execute("UPDATE runs SET start_ms = start_ms - 3456000000", [])
+        .unwrap();
+}
+
+fn insert_dead_active_run(env: &TestEnv, run_id: &str) {
+    common::insert_run_row(
+        env,
+        run_id,
+        "dead-job",
+        "active",
+        uatu::util::now_ms() - 60_000,
+        0x3ffff0,
+        1,
+        "dead-boot",
+    );
+}
+
+#[test]
+fn flush_under_an_unusable_config_keeps_queued_alerts() {
+    let server = FakeDiscord::start(vec![Behavior::Status(500)]);
+    let env = TestEnv::new();
+    let config = format!(
+        "typo_key = true\n{}",
+        discord_config(&server.url(), r#"["failure"]"#)
+    );
+    env.write_config(&config);
+    env.run_code(&["run", "--name", "j", "--", "false"]);
+    assert_eq!(server.hit_count(), 1, "first attempt hit the 500");
+    let sql = env.sql();
+    sql.execute("UPDATE deliveries SET next_attempt_ms = 1", [])
+        .unwrap();
+    let delivery = || -> (String, i64, Option<i64>) {
+        sql.query_row(
+            "SELECT state, attempt_count, next_attempt_ms FROM deliveries",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    under_unusable_config(&env, &config, || {
+        assert_refused(&env, &["flush"], || {
+            assert_eq!(delivery(), ("queued".to_string(), 1, Some(1)));
+        });
+    });
+    assert_eq!(server.hit_count(), 1);
+
+    let out = env.run_ok(&["flush"]);
+    assert!(
+        out.stderr.is_empty(),
+        "flush does not repeat config warnings"
+    );
+    assert_eq!(server.hit_count(), 2, "delivered after the repair");
+    assert_eq!(delivery().0, "delivered");
+}
+
+#[test]
+fn inspecting_a_dead_run_under_an_unusable_config_keeps_its_stale_alert() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    for args in [&["history"][..], &["show", RUN], &["status"]] {
+        let server = FakeDiscord::start(vec![]);
+        let env = TestEnv::new();
+        let config = discord_config(&server.url(), r#"["stale"]"#);
+        env.write_config(&config);
+        env.run_ok(&["run", "--", "true"]); // create schema
+        insert_dead_active_run(&env, RUN);
+        let sql = env.sql();
+        let stale_alerts = || -> i64 {
+            sql.query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE event='stale'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let status = || env.db().get_run(RUN).unwrap().unwrap().status.as_str();
+
+        under_unusable_config(&env, &config, || {
+            let human = env.run_ok(args);
+            assert!(String::from_utf8_lossy(&human.stdout).contains(RUN));
+            let json = env.run_ok(&[args, &["--json"]].concat());
+            assert_eq!(status(), "active", "{args:?}");
+            let shown: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+            assert!(shown.to_string().contains(RUN), "{args:?}: {shown}");
+            for out in [human, json] {
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    err.contains("stale-run detection is skipped"),
+                    "{args:?}: {err}"
+                );
+            }
+        });
+
+        let out = env.run_ok(args);
+        assert!(out.stderr.is_empty(), "{args:?} after the repair");
+        assert_eq!(status(), "stale", "{args:?}");
+        assert_eq!(stale_alerts(), 1, "{args:?}");
+        env.run_ok(&["flush"]);
+        env.run_ok(&["flush"]);
+        assert_eq!(server.hit_count(), 1, "{args:?}: exactly one alert");
+        let title = server.embed(0)["title"].as_str().unwrap().to_string();
+        assert!(title.starts_with("STALE:"), "{args:?}: {title}");
+    }
+}
+
+#[test]
+fn unusable_config_at_a_missing_path_or_the_default_location_is_not_ignored() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    let env = TestEnv::new();
+    env.run_ok(&["run", "--", "true"]); // create schema
+    insert_dead_active_run(&env, RUN);
+    let missing = env.dir.path().join("no such dir/uatu.toml");
+    let default = env.xdg_config_target();
+    std::fs::create_dir_all(default.parent().unwrap()).unwrap();
+    std::fs::write(&default, "oops = [").unwrap();
+
+    for (path, flag) in [(&missing, Some(&missing)), (&default, None)] {
+        let run = |args: &[&str]| {
+            let mut cmd = env.cmd_raw(args);
+            cmd.arg("--data-dir").arg(env.state_dir());
+            if let Some(path) = flag {
+                cmd.arg("--config").arg(path);
+            }
+            let out = cmd.output().unwrap();
+            let status = env.db().get_run(RUN).unwrap().unwrap().status;
+            assert_eq!(status.as_str(), "active", "{args:?} with {path:?}");
+            (
+                out.status.code(),
+                String::from_utf8(out.stderr).expect("utf-8 stderr"),
+            )
+        };
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            let (code, err) = run(args);
+            assert_eq!(code, Some(1), "{args:?} with {path:?}: {err}");
+            // The suggested command checks the file that was refused.
+            let hint = err.split('`').nth(1).expect("a suggested command");
+            let hint = hint.replacen("uatu", common::uatu_bin(), 1);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &hint])
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                format!("validating {}\n", path.display())
+            );
+        }
+        for args in [&["history"][..], &["show", RUN], &["status"]] {
+            let (code, err) = run(args);
+            assert_eq!(code, Some(0), "{args:?} with {path:?}: {err}");
+            assert!(err.contains("stale-run detection is skipped"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn inspection_marks_dead_runs_stale_without_a_config_file() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    for args in [&["history"][..], &["show", RUN], &["status"]] {
+        let env = TestEnv::new();
+        env.run_ok(&["run", "--", "true"]); // create schema
+        insert_dead_active_run(&env, RUN);
+        let out = env.run_ok(args);
+        assert!(out.stderr.is_empty(), "{args:?}");
+        let status = env.db().get_run(RUN).unwrap().unwrap().status;
+        assert_eq!(status.as_str(), "stale", "{args:?}");
+    }
+}
+
+#[test]
+fn config_warnings_are_printed_and_stop_neither_inspection_nor_maintenance() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    for (config, warning) in [
+        ("typo_key = true\n", "typo_key"),
+        ("[redaction]\nliterals = [1]\n", "[redaction] is invalid"),
+        ("[global]\nkill_grace = 5\n", "[global] is invalid"),
+        ("[log]\nmax_bytes = \"lots\"\n", "[log] is invalid"),
+        ("[notify]\nevents = \"stale\"\n", "[notify] is invalid"),
+        ("[retention]\nmax_agee = \"90d\"\n", "max_agee"),
+    ] {
+        for args in [
+            &["history"][..],
+            &["show", RUN],
+            &["status"],
+            &["flush"],
+            &["prune"],
+        ] {
+            let env = TestEnv::new();
+            env.run_ok(&["run", "--name", "old-job", "--", "true"]);
+            let old = env.latest_run()["run_id"].as_str().unwrap().to_string();
+            age_all_runs_40_days(&env);
+            insert_dead_active_run(&env, RUN);
+            env.write_config(config);
+
+            let out = env.run_ok(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            if args == ["flush"] {
+                assert_eq!(err, "", "{config}");
+            } else {
+                assert!(err.contains(warning), "{args:?}: {err}");
+            }
+            let stale = env.db().get_run(RUN).unwrap().unwrap().status.as_str() == "stale";
+            assert_eq!(stale, args != ["prune"], "{args:?} with {config}");
+            let pruned = env.db().get_run(&old).unwrap().is_none();
+            let prunes = args == ["flush"] || args == ["prune"];
+            assert_eq!(pruned, prunes, "{args:?} with {config}");
+        }
+    }
+}
+
 #[test]
 fn opportunistic_flush_skips_when_locked_no_double_send() {
     let server = FakeDiscord::start(vec![]);
@@ -1674,6 +1918,168 @@ fn prune_dry_run_and_real() {
         "output deleted"
     );
     assert!(env.db().get_run(&run_id).unwrap().is_none(), "row deleted");
+}
+
+#[test]
+fn flush_and_prune_under_an_unusable_config_keep_runs_inside_the_configured_retention() {
+    let env = TestEnv::new();
+    let config = "[retention]\nmax_age = \"90d\"\n";
+    env.write_config(config);
+    env.run_ok(&["run", "--name", "old-job", "--", "echo", "old data"]);
+    let run = env.latest_run();
+    let output_path = run["stdout"]["path"].as_str().unwrap();
+    age_all_runs_40_days(&env);
+    let assert_kept = || {
+        assert_eq!(env.latest_run()["run_id"], run["run_id"]);
+        assert_eq!(std::fs::read(output_path).unwrap(), b"old data\n");
+    };
+
+    under_unusable_config(&env, config, || {
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            assert_refused(&env, args, assert_kept);
+        }
+    });
+    for args in [&["flush"][..], &["prune"]] {
+        env.run_ok(args);
+        assert_kept();
+    }
+}
+
+#[test]
+fn flush_and_prune_under_an_unusable_config_create_no_state() {
+    let env = TestEnv::new();
+    let configured = env.dir.path().join("configured");
+    let config = format!("[global]\ndata_dir = \"{}\"\n", configured.display());
+    let default = env.dir.path().join("xdg-state");
+    let assert_no_state = || {
+        for dir in [&env.state_dir(), &default, &configured] {
+            assert!(!dir.exists(), "created {}", dir.display());
+        }
+    };
+    under_unusable_config(&env, &config, || {
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            assert_refused(&env, args, assert_no_state);
+            // Without --data-dir, falling back to the default directory would
+            // also be the wrong one.
+            let mut cmd = env.cmd_raw(args);
+            let out = cmd.arg("--config").arg(env.config_path()).output().unwrap();
+            assert_no_state();
+            assert_eq!(out.status.code(), Some(1), "{args:?}");
+        }
+    });
+}
+
+/// Invalid values in `[retention]`, and things that are not a table.
+const BAD_RETENTION: [&str; 5] = [
+    "[retention]\nmax_age = \"90d\"\nmax_bytes = \"lots\"\n",
+    "[retention]\nmax_age = \"90\"\n",
+    "[retention]\nmax_age = 90\n",
+    "retention = \"90d\"\n",
+    "[[retention]]\nmax_age = \"90d\"\n",
+];
+
+#[test]
+fn flush_and_prune_under_an_invalid_retention_touch_nothing() {
+    let server = FakeDiscord::start(vec![Behavior::Status(500)]);
+    let reporting = discord_config(&server.url(), r#"["failure"]"#);
+    let env = TestEnv::new();
+    let repaired = format!("[retention]\nmax_age = \"90d\"\n{reporting}");
+    env.write_config(&repaired);
+    env.run_code(&["run", "--name", "old-job", "--", "false"]);
+    assert_eq!(server.hit_count(), 1, "first attempt hit the 500");
+    let run = env.latest_run();
+    age_all_runs_40_days(&env);
+    let sql = env.sql();
+    sql.execute("UPDATE deliveries SET next_attempt_ms = 1", [])
+        .unwrap();
+    let delivery = || -> String {
+        sql.query_row("SELECT state FROM deliveries", [], |r| r.get(0))
+            .unwrap()
+    };
+    let old_run_is_kept = || {
+        let run_id = run["run_id"].as_str().unwrap();
+        env.db().get_run(run_id).unwrap().is_some()
+    };
+
+    for retention in BAD_RETENTION {
+        let fresh = TestEnv::new();
+        for env in [&env, &fresh] {
+            env.write_config(&format!("{retention}{reporting}"));
+        }
+        for args in [&["flush"][..], &["prune"], &["prune", "--dry-run"]] {
+            let err = assert_refused(&env, args, || {
+                assert!(old_run_is_kept(), "{args:?} with {retention}");
+                assert_eq!(delivery(), "queued", "{args:?} with {retention}");
+            });
+            for part in ["config table [retention] is invalid: ", "nothing was done"] {
+                assert!(err.contains(part), "{args:?} with {retention}: {err}");
+            }
+            assert_refused(&fresh, args, || {
+                assert!(!fresh.state_dir().exists(), "{args:?} with {retention}");
+            });
+        }
+    }
+    assert_eq!(server.hit_count(), 1);
+
+    env.write_config(&repaired);
+    env.run_ok(&["prune"]);
+    env.run_ok(&["flush"]);
+    assert!(old_run_is_kept());
+    assert_eq!(delivery(), "delivered");
+    env.write_config(&reporting);
+    env.run_ok(&["prune"]);
+    assert!(!old_run_is_kept(), "the default retention is 30 days");
+}
+
+#[test]
+fn run_and_inspection_go_on_under_an_invalid_retention() {
+    const RUN: &str = "STALE0PID11111111111111111";
+    const WARNING: &str = "config table [retention] is invalid and was ignored: ";
+    for retention in BAD_RETENTION {
+        let server = FakeDiscord::start(vec![]);
+        let env = TestEnv::new();
+        env.run_ok(&["run", "--name", "old-job", "--", "true"]);
+        age_all_runs_40_days(&env);
+        insert_dead_active_run(&env, RUN);
+        let reporting = discord_config(&server.url(), r#"["stale"]"#);
+        env.write_config(&format!("{retention}{reporting}"));
+
+        for args in [&["history"][..], &["show", RUN], &["status"]] {
+            let out = env.run_ok(args);
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(WARNING), "{args:?} with {retention}: {err}");
+        }
+        assert_eq!(server.hit_count(), 0, "the stale alert is queued");
+
+        let job = ["run", "--", "sh", "-c", "echo out; exit 7"];
+        let (code, out, err) = env.run_code(&job);
+        assert_eq!((code, out.as_str()), (7, "out\n"), "{retention}");
+        assert!(err.contains(WARNING), "{retention}: {err}");
+        assert_eq!(server.hit_count(), 1, "`run` delivers what is queued");
+        let runs = env.history_json().as_array().unwrap().len();
+        assert_eq!(runs, 3, "`run` does not prune");
+    }
+}
+
+#[test]
+fn flush_and_prune_work_without_a_config_file() {
+    const DEAD: &str = "STALE0PID11111111111111111";
+    let env = TestEnv::new();
+    for args in [&["flush"][..], &["prune"]] {
+        env.run_ok(&["run", "--name", "old-job", "--", "true"]);
+        let old = env.latest_run()["run_id"].as_str().unwrap().to_string();
+        age_all_runs_40_days(&env);
+        if args == ["flush"] {
+            insert_dead_active_run(&env, DEAD);
+        }
+        let out = env.run_ok(args);
+        assert!(out.stderr.is_empty(), "{args:?}");
+        assert!(env.db().get_run(&old).unwrap().is_none(), "{args:?}");
+        if args == ["flush"] {
+            let dead = env.db().get_run(DEAD).unwrap().unwrap();
+            assert_eq!(dead.status.as_str(), "stale");
+        }
+    }
 }
 
 #[test]

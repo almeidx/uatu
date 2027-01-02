@@ -1,10 +1,11 @@
 //! `uatu history` / `show` / `status`: reconcile (enqueue-only,
-//! never send), then render human or JSON output.
+//! never send), then render human or JSON output. Under an unusable config
+//! they only render.
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use serde_json::json;
 
-use crate::commands::{CmdResult, Opened, StateArgs};
+use crate::commands::{CmdResult, Inspected, StateArgs};
 use crate::db::{CaptureMeta, DeliveryRow, DeliveryState, RunRow, RunStatus};
 use crate::reconcile;
 use crate::util::{
@@ -68,10 +69,14 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
-/// Open state and reconcile stale runs before rendering; enqueue only.
-fn open_reconciled(args: &StateArgs) -> Result<Opened, String> {
-    let opened = args.open()?;
-    if let Err(e) = reconcile::reconcile(&opened.state.db, &opened.config, &opened.state.oplog) {
+/// Open state and reconcile stale runs before rendering; enqueue only. A run
+/// is marked stale once, so without a config to name the reporters its alert
+/// would be lost: it stays active until the config is repaired.
+fn open_reconciled(args: &StateArgs) -> Result<Inspected, String> {
+    let opened = args.open_to_inspect()?;
+    if let Some(cfg) = &opened.config
+        && let Err(e) = reconcile::reconcile(&opened.state.db, cfg, &opened.state.oplog)
+    {
         warn(format_args!("reconcile failed: {e}"));
     }
     Ok(opened)

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, LoadOutcome};
 use crate::db::{Db, StateError};
 use crate::lock::{self, FlushLock};
 use crate::oplog::OpLog;
@@ -97,32 +97,81 @@ impl State {
     }
 }
 
-/// Config + state as inspection and maintenance commands see them.
+/// Config + state for the commands that change state as the config says.
 pub struct Opened {
     pub config: Config,
     pub redactor: Arc<Redactor>,
     pub state: State,
 }
 
+/// State for the commands that show it.
+pub struct Inspected {
+    /// `None` when the config file is unusable: state was then located through
+    /// the defaults, which say nothing about the user's reporters. No config
+    /// file at all is a valid setup, and `Some`.
+    pub config: Option<Config>,
+    pub state: State,
+}
+
 impl StateArgs {
     /// Load config (reporting its problems on stderr) and open state. Unlike
-    /// `run`, these commands fail when state is unavailable.
+    /// `run`, these commands fail when state is unavailable. They also fail,
+    /// before touching any state, when the config file is unusable or its
+    /// [retention] table is invalid: acting on the defaults would drop alerts
+    /// and runs that the file says to keep.
     pub fn open(&self) -> Result<Opened, String> {
         self.open_reporting(|problem| warn(problem))
     }
 
-    /// [`Self::open`] without repeating config problems: for a command cron
-    /// runs every few minutes, each stderr line would become mail.
+    /// [`Self::open`] without repeating config warnings: for a command cron
+    /// runs every few minutes, each stderr line would become mail. What
+    /// [`Self::open`] refuses is still an error, because nothing is delivered
+    /// until it is repaired.
     pub fn open_quietly(&self) -> Result<Opened, String> {
         self.open_reporting(|_| {})
     }
 
     fn open_reporting(&self, report: impl Fn(&str)) -> Result<Opened, String> {
         let loaded = config::load_runtime(self.config.as_deref());
-        loaded.warnings.iter().for_each(|w| report(w));
-        if let Some(e) = &loaded.invalid {
-            report(&format!("{e}; using defaults"));
+        let invalid_retention = loaded.retention_invalid.as_ref();
+        if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
+            // The first line says what is wrong. Under broken TOML, the others
+            // quote the source line, which can hold a webhook URL or password.
+            let problem = e.lines().next().unwrap_or(e);
+            let path = loaded.path.unwrap_or_default();
+            return Err(format!(
+                "{problem}; nothing was done, see `uatu config validate --config {path:?}`"
+            ));
         }
+        let (redactor, state) = self.open_state(&loaded, report)?;
+        Ok(Opened {
+            config: loaded.config,
+            redactor,
+            state,
+        })
+    }
+
+    /// Open state to show it, which works under an unusable config too.
+    pub fn open_to_inspect(&self) -> Result<Inspected, String> {
+        let loaded = config::load_runtime(self.config.as_deref());
+        if let Some(e) = &loaded.invalid {
+            warn(format_args!(
+                "{e}; using defaults, stale-run detection is skipped"
+            ));
+        }
+        let (_, state) = self.open_state(&loaded, |problem| warn(problem))?;
+        Ok(Inspected {
+            config: loaded.invalid.is_none().then_some(loaded.config),
+            state,
+        })
+    }
+
+    fn open_state(
+        &self,
+        loaded: &LoadOutcome,
+        report: impl Fn(&str),
+    ) -> Result<(Arc<Redactor>, State), String> {
+        loaded.warnings.iter().for_each(|w| report(w));
         // Without a usable redactor these commands still run; their own log
         // lines and stored errors then go unredacted.
         let redactor = Arc::new(loaded.redactor().unwrap_or_else(|e| {
@@ -135,11 +184,7 @@ impl StateArgs {
             Arc::clone(&redactor),
             None,
         )?;
-        Ok(Opened {
-            config: loaded.config,
-            redactor,
-            state,
-        })
+        Ok((redactor, state))
     }
 }
 
