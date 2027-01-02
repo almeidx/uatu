@@ -26,6 +26,7 @@ use crate::config::{self, Config, LoadOutcome};
 use crate::db::{Db, StateError};
 use crate::lock::{self, FlushLock};
 use crate::oplog::OpLog;
+use crate::quote::{one_line, shell_word};
 use crate::redact::Redactor;
 use crate::retention::{self, PruneReport};
 use crate::state::{self, Paths};
@@ -137,7 +138,8 @@ impl StateArgs {
         if let Some(e) = loaded.invalid.as_ref().or(invalid_retention) {
             let path = loaded.path.unwrap_or_default();
             return Err(format!(
-                "{e}; nothing was done, see `uatu config validate --config {path:?}`"
+                "{e}; nothing was done, see `uatu config validate --config={}`",
+                shell_word(&path)
             ));
         }
         let (redactor, state) = self.open_state(&loaded, report)?;
@@ -148,12 +150,26 @@ impl StateArgs {
         })
     }
 
-    /// Open state to show it, which works under an unusable config too.
+    /// Open state to show it, which works under an unusable config too. The
+    /// file may then name another state directory than the default one, so
+    /// the default is only shown when it is there, and never created.
     pub fn open_to_inspect(&self) -> Result<Inspected, String> {
         let loaded = config::load_runtime(self.config.as_deref());
         if let Some(e) = &loaded.invalid {
+            let mut shown = String::new();
+            if self.data_dir.is_none() {
+                let default = Paths::new(&config::resolve_state_dir(None, &loaded.config));
+                let dir = one_line(&default.state_dir);
+                if let Ok(false) = default.db.try_exists() {
+                    return Err(format!(
+                        "{e}; the default state directory {dir} holds no state, \
+                         use --data-dir to select the one that the config file names"
+                    ));
+                }
+                shown = format!(", showing {dir} (use --data-dir to select another directory)");
+            }
             warn(format_args!(
-                "{e}; using defaults, stale-run detection is skipped"
+                "{e}; using defaults{shown}, stale-run detection is skipped"
             ));
         }
         let (_, state) = self.open_state(&loaded, |problem| warn(problem))?;

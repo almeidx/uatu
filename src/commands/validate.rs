@@ -3,6 +3,7 @@
 //! plus the checks that need the whole config (references, reporter
 //! definitions).
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::PathBuf;
 
 use crate::commands::CmdResult;
@@ -18,7 +19,20 @@ pub struct ValidateArgs {
 }
 
 pub fn cmd_validate(args: ValidateArgs) -> CmdResult {
-    let Some(path) = config::resolve_config_path(args.config.as_deref()) else {
+    let found = config::resolve_config_path(args.config.as_deref());
+    // Refuse here what reading would wait for or explain badly. What the system
+    // reports, reading reports too, and a pipe can be opened only once.
+    if let Some(path) = &found
+        && !std::fs::metadata(path).is_ok_and(|md| md.file_type().is_fifo())
+        && let Err(e) = config::open_config(path)
+        && e.raw_os_error().is_none()
+    {
+        return Err(format!(
+            "cannot read config {}: {e}",
+            crate::quote::one_line(path)
+        ));
+    }
+    let Some(path) = found else {
         return Err(format!(
             "no config file found (searched {})",
             config::CONFIG_SEARCH_ORDER

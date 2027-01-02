@@ -17,6 +17,7 @@ mod identity;
 mod message;
 mod oplog;
 mod prompt;
+mod quote;
 mod reconcile;
 mod redact;
 mod report;

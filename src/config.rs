@@ -13,12 +13,17 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::quote::one_line;
 use crate::redact::Redactor;
 use crate::util::{parse_bytes, parse_duration, string_enum};
 
@@ -630,14 +635,163 @@ fn user_config_path() -> Option<PathBuf> {
     Some(base.join("uatu").join("uatu.toml"))
 }
 
+/// The config file to read: `--config`, else the first file in a default
+/// location. When there is none, but something in such a location is in the
+/// way of one, this is the path of that: reading it then fails, which is
+/// different from having no config at all.
 pub fn resolve_config_path(cli: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = cli {
         return Some(p.to_path_buf());
     }
+    match search(default_locations()) {
+        Ok(file) => Some(file),
+        Err(obstacle) => obstacle,
+    }
+}
+
+/// The config file in a default location, if there is one.
+pub fn default_config_file() -> Option<PathBuf> {
+    search(default_locations()).ok()
+}
+
+fn default_locations() -> impl Iterator<Item = PathBuf> {
     user_config_path()
         .into_iter()
         .chain([PathBuf::from(SYSTEM_CONFIG)])
-        .find(|p| p.is_file())
+}
+
+/// The first regular file. `Err` when there is none, with the first path that
+/// may be meant as a config file: one that is something else, or that cannot be
+/// looked at.
+fn search(locations: impl Iterator<Item = PathBuf>) -> Result<PathBuf, Option<PathBuf>> {
+    let mut obstacle = None;
+    for path in locations {
+        let absent = match std::fs::metadata(&path) {
+            Ok(md) if md.is_file() => return Ok(path),
+            Ok(_) => false,
+            Err(e) => match e.kind() {
+                io::ErrorKind::NotFound => dangling_symlink(&path).is_none(),
+                io::ErrorKind::NotADirectory => true,
+                _ => false,
+            },
+        };
+        if !absent {
+            obstacle.get_or_insert(path);
+        }
+    }
+    Err(obstacle)
+}
+
+/// For a `path` that was not found: the symlink without a target that is to
+/// blame, either the file itself or its directory.
+fn dangling_symlink(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .take(2)
+        .find(|p| p.is_symlink() && !p.exists())
+}
+
+/// How long a pipe may take to deliver a whole config, and how much it may
+/// deliver: a job waits for it.
+const PIPE_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPE_MAX_BYTES: usize = 1 << 20;
+
+/// Open whatever is at `path` without waiting for the other end of a FIFO, and
+/// without making a terminal ours.
+fn open_without_waiting(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(|e| match dangling_symlink(path) {
+            Some(link) if e.kind() == io::ErrorKind::NotFound => io::Error::new(
+                e.kind(),
+                format!("{} is a symlink without a target", one_line(link)),
+            ),
+            _ => e,
+        })
+}
+
+/// Only a regular file will do, or `/dev/null` for an empty config. Reading
+/// anything else could take forever.
+fn require_regular(file: File) -> io::Result<File> {
+    let md = file.metadata()?;
+    let is_dev_null = md.file_type().is_char_device() && md.rdev() == libc::makedev(1, 3);
+    if !md.is_file() && !is_dev_null {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// Open a config file that is there to stay, unlike what comes from a pipe.
+pub fn open_config(path: &Path) -> io::Result<File> {
+    open_without_waiting(path).and_then(require_regular)
+}
+
+/// The text of a config file, or of a pipe such as `--config <(...)`.
+fn read_config(path: &Path) -> io::Result<String> {
+    let file = open_without_waiting(path)?;
+    if file.metadata()?.file_type().is_fifo() {
+        let text = read_pipe(&file, PIPE_TIMEOUT);
+        if text.is_err() {
+            // A failure leaves the job with the stdin it was given.
+            let _ = keep_from_job(&file);
+        }
+        return text;
+    }
+    require_regular(file).and_then(io::read_to_string)
+}
+
+/// With `--config /dev/stdin`, the job inherits the pipe. After a complete read
+/// it finds an empty stdin. After a refusal it must not find the rest of the
+/// config there, so it gets `/dev/null`.
+fn keep_from_job(pipe: &File) -> io::Result<()> {
+    let stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?).metadata()?;
+    let pipe = pipe.metadata()?;
+    if (stdin.dev(), stdin.ino()) == (pipe.dev(), pipe.ino()) {
+        let null = File::open("/dev/null")?;
+        if unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Read a pipe to its end, which must come within `timeout`.
+fn read_pipe(mut pipe: &File, timeout: Duration) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut text = Vec::new();
+    let mut chunk = [0; 8192];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the pipe did not end within {}", Dur(timeout)),
+            ));
+        }
+        // Before the first writer comes, a read would report the end. `poll`
+        // does not.
+        let mut ready = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left_ms = left.as_millis() as libc::c_int + 1;
+        if unsafe { libc::poll(&mut ready, 1, left_ms) } < 1 {
+            continue;
+        }
+        match pipe.read(&mut chunk) {
+            Ok(0) => return io::read_to_string(&text[..]),
+            Ok(n) if text.len() + n > PIPE_MAX_BYTES => {
+                return Err(io::Error::other(format!(
+                    "the pipe has more than {}",
+                    ByteSize(PIPE_MAX_BYTES as u64)
+                )));
+            }
+            Ok(n) => text.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Where `uatu init` writes: the per-user config path.
@@ -645,9 +799,9 @@ pub fn default_config_target() -> PathBuf {
     user_config_path().unwrap_or_else(|| PathBuf::from("./uatu/uatu.toml"))
 }
 
-/// Lenient runtime load: missing file → configless; invalid TOML → local-only;
-/// per-table type errors → that table falls back to defaults with a warning;
-/// unknown keys → warnings.
+/// Lenient runtime load: no file → configless; a file that cannot be read or is
+/// not TOML → local-only; per-table type errors → that table falls back to
+/// defaults with a warning; unknown keys → warnings.
 pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
     let mut out = LoadOutcome {
         path: None,
@@ -661,10 +815,10 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         return out;
     };
     out.path = Some(path.clone());
-    let text = match std::fs::read_to_string(&path) {
+    let text = match read_config(&path) {
         Ok(t) => t,
         Err(e) => {
-            out.invalid = Some(format!("cannot read config {}: {e}", path.display()));
+            out.invalid = Some(format!("cannot read config {}: {e}", one_line(&path)));
             return out;
         }
     };
@@ -673,7 +827,7 @@ pub fn load_runtime(cli: Option<&Path>) -> LoadOutcome {
         Err(e) => {
             out.invalid = Some(format!(
                 "invalid TOML in {}: {}",
-                path.display(),
+                one_line(&path),
                 without_source_line(&text, &e)
             ));
             return out;
@@ -1472,5 +1626,103 @@ digest = "off"
             }
         }
         assert!(explained > damaged.len() / 2, "{explained} were refused");
+    }
+
+    #[test]
+    fn a_later_config_file_wins_over_an_obstacle() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("directory")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        std::os::unix::fs::symlink("directory", at("linked")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(at("fifo"))
+            .status();
+        assert!(made.unwrap().success());
+        std::fs::write(at("file"), "").unwrap();
+        std::fs::write(at("other file"), "").unwrap();
+        let found = |names: &[&str]| search(names.iter().map(|name| at(name)));
+
+        for (names, expected) in [
+            (&["file", "other file"][..], Ok("file")),
+            (&["absent", "other file"], Ok("other file")),
+            (&["directory", "file"], Ok("file")),
+            (&["dangling", "file"], Ok("file")),
+            (&["fifo", "file"], Ok("file")),
+            (&["fifo"], Err(Some("fifo"))),
+            (&["directory", "dangling"], Err(Some("directory"))),
+            (&["absent", "dangling"], Err(Some("dangling"))),
+            (&["dangling/uatu.toml"], Err(Some("dangling/uatu.toml"))),
+            (&["linked/uatu.toml"], Err(None)),
+            (&["absent", "absent/uatu.toml", "file/uatu.toml"], Err(None)),
+        ] {
+            let expected = expected.map(at).map_err(|path| path.map(at));
+            assert_eq!(found(names), expected, "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_pipe_must_end_in_time() {
+        use std::io::Write;
+        const LONG: Duration = Duration::from_secs(60);
+        const SHORT: Duration = Duration::from_millis(50);
+        let pipe = || {
+            let (reader, writer) = io::pipe().unwrap();
+            (File::from(std::os::fd::OwnedFd::from(reader)), writer)
+        };
+        let error = |result: io::Result<String>| result.unwrap_err().to_string();
+
+        let (reader, mut writer) = pipe();
+        let slow = std::thread::spawn(move || {
+            for part in ["[log]\n", "trim = ", "\"head\"\n"] {
+                writer.write_all(part.as_bytes()).unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        assert_eq!(
+            read_pipe(&reader, LONG).unwrap(),
+            "[log]\ntrim = \"head\"\n"
+        );
+        slow.join().unwrap();
+
+        // The limit is for the whole text, not for each part of it.
+        let (reader, mut writer) = pipe();
+        let trickle = std::thread::spawn(move || {
+            while writer.write_all(b"#").is_ok() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        assert_eq!(
+            error(read_pipe(&reader, SHORT)),
+            "the pipe did not end within 50ms"
+        );
+        drop(reader);
+        trickle.join().unwrap();
+
+        let (reader, mut writer) = pipe();
+        let endless = std::thread::spawn(move || while writer.write_all(&[b'#'; 4096]).is_ok() {});
+        assert_eq!(
+            error(read_pipe(&reader, LONG)),
+            "the pipe has more than 1MiB"
+        );
+        drop(reader);
+        endless.join().unwrap();
+
+        for (size, fits) in [(PIPE_MAX_BYTES, true), (PIPE_MAX_BYTES + 1, false)] {
+            let (reader, mut writer) = pipe();
+            let full = std::thread::spawn(move || drop(writer.write_all(&vec![b'#'; size])));
+            assert_eq!(read_pipe(&reader, LONG).is_ok(), fits, "{size}");
+            drop(reader);
+            full.join().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        assert_eq!(
+            error(read_pipe(&open_without_waiting(&fifo).unwrap(), SHORT)),
+            "the pipe did not end within 50ms"
+        );
     }
 }

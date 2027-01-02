@@ -104,6 +104,7 @@ Dependencies point down this list: `commands` → `report` → `message` /
   drivers.
 - `src/config.rs` — schema, lenient parsing, `to_toml`, effective settings.
 - `src/capture.rs` / `src/redact.rs` — capped capture and redaction.
+- `src/quote.rs` — paths in one-line messages and in suggested shell commands.
 - `src/reconcile.rs` + `src/liveness.rs` — stale-run detection
   (pid + /proc start time + boot id; never bare `kill(pid, 0)`).
 - `src/prompt.rs` — the `Ui` prompt trait with two backends: `TermUi`

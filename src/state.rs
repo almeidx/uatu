@@ -14,6 +14,16 @@ pub struct Paths {
 }
 
 impl Paths {
+    /// Where things are in `state_dir`, whether it exists or not.
+    pub fn new(state_dir: &Path) -> Paths {
+        Paths {
+            state_dir: state_dir.to_path_buf(),
+            db: state_dir.join("uatu.db"),
+            lock: state_dir.join("flush.lock"),
+            output: state_dir.join("output"),
+        }
+    }
+
     pub fn run_output_dir(&self, job_id: &str, run_id: &str) -> PathBuf {
         self.output.join(job_id).join(run_id)
     }
@@ -21,15 +31,10 @@ impl Paths {
 
 /// Errors here put `run` into passthrough mode.
 pub fn prepare(state_dir: &Path) -> std::io::Result<Paths> {
-    mkdir_0700_all(state_dir)?;
-    let output = state_dir.join("output");
-    mkdir_0700_all(&output)?;
-    Ok(Paths {
-        state_dir: state_dir.to_path_buf(),
-        db: state_dir.join("uatu.db"),
-        lock: state_dir.join("flush.lock"),
-        output,
-    })
+    let paths = Paths::new(state_dir);
+    mkdir_0700_all(&paths.state_dir)?;
+    mkdir_0700_all(&paths.output)?;
+    Ok(paths)
 }
 
 pub fn mkdir_0700_all(path: &Path) -> std::io::Result<()> {

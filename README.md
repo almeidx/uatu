@@ -140,6 +140,13 @@ runtime unknown keys only warn; `uatu config validate` rejects them. It also
 quotes the line or value that is wrong. Runtime messages do not, because they
 end up in cron mail and in the log.
 
+When the file cannot be read or parsed, `uatu run` warns and runs the job
+without alerts. `uatu flush` and `uatu prune` do nothing and fail until it is
+repaired. The same goes for a default location that uatu cannot look into, or
+where `uatu.toml` or its directory `uatu` is a dangling symlink, unless the
+other location has a usable file. If you want no config in that case, pass
+`--config /dev/null`.
+
 ```toml
 [notify]
 events = ["failure", "recovery"]   # success | failure | recovery | stale | long_run
