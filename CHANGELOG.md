@@ -3,6 +3,35 @@
 All notable changes to this project will be documented in this file.
 
 
+## [1.1.0] - 2027-01-02
+
+- fix: be strict about state and output while the config is broken (#124)
+- fix: tell an unusable config location from no config (#117)
+- fix: keep config values out of runtime messages (#116)
+- fix: leave state alone when the config file is unusable (#105)
+- fix: let the job inherit the signals that uatu was started with ignored (#110)
+- fix: see the job end when SIGCHLD is inherited ignored (#104)
+- refactor: make the long-run alert one state (#101)
+- fix: record a run's result once, also after a stale mark (#100)
+- fix: say in failure alerts when the captured output is incomplete (#109)
+- fix: settle deliveries only through a claim (#103)
+- refactor: admit digest entries through one fitting step (#99)
+- fix: pick each schema step under the lock that applies it (#96)
+- docs: split the install steps so the repository is added once (#123)
+- fix: do not let a stuck or size-limited stderr hold the job (#119)
+- fix: survive an unwritable stdout in every command but run (#112)
+- fix: survive an unwritable stderr (#106)
+- perf: redact and store captured output in blocks of lines (#114)
+- refactor: make the capture sink phase explicit (#97)
+- fix: report lost output and notice at once that its reader is gone (#120)
+- fix: bound the wait for a detached child that never stops writing (#107)
+- fix: do not record detached children when cron closes the output early (#98)
+- deps: Lock file maintenance (#122)
+- deps: Update patch/minor dependencies (#121)
+- deps: Lock file maintenance (#95)
+- deps: Update patch/minor dependencies (#94)
+
+
 ## [1.0.3] - 2026-12-18
 
 - build: add a pacman package (#90)
