@@ -474,6 +474,7 @@ fn attempt_row(ctx: &DeliverCtx, row: &DeliveryRow, deadline: Option<Instant>) -
         &ctx.host,
         delayed,
         include_tails,
+        ctx.redactor,
     ))
     .render(reporter);
     sent(ctx.sender.send(&rendered, budget))
