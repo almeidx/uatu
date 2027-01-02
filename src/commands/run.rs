@@ -17,7 +17,7 @@ use signal_hook::iterator::Signals;
 use crate::capture::{Keep, spawn_capture};
 use crate::commands::{State, StateArgs};
 use crate::config::{self, CaptureMode, CliOverrides, Config, Effective};
-use crate::db::{BUSY_TIMEOUT, CaptureMeta, Db, RunOutcome, RunStart, RunStatus};
+use crate::db::{BUSY_TIMEOUT, CaptureMeta, Db, RunEnd, RunOutcome, RunStart, RunStatus};
 use crate::events::{self, Event};
 use crate::identity::{self, ExecMode};
 use crate::liveness::{self, Liveness};
@@ -57,9 +57,8 @@ pub struct RunArgs {
     pub cmd: Vec<OsString>,
 }
 
-// Exit codes: 124 timeout, 125 internal pre-start, 126 not
-// executable, 127 not found, 128+N signal.
-const EXIT_TIMEOUT: i32 = 124;
+// Exit codes for a child that never started: 125 internal, 126 not
+// executable, 127 not found. `RunEnd` has the others.
 const EXIT_INTERNAL: i32 = 125;
 const EXIT_NOT_EXECUTABLE: i32 = 126;
 const EXIT_NOT_FOUND: i32 = 127;
@@ -250,7 +249,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         }
         ExecMode::Shell => (None, Some(redactor.redact_str(&argv_lossy[0]))),
     };
-    let recorded = match db.insert_run(&RunStart {
+    let record = match db.insert_run(&RunStart {
         run_id: &run_id,
         job_id: &job_id,
         job_id_inferred: inferred_basename.is_some(),
@@ -268,10 +267,10 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         wrapper: &me,
         expected_duration_ms: eff.expected_duration.map(duration_ms_i64),
     }) {
-        Ok(()) => true,
+        Ok(()) => Record::Open,
         Err(e) => {
             warn(format_args!("cannot record run start: {e}"));
-            false
+            Record::Unavailable
         }
     };
     let mut run = Observed {
@@ -281,7 +280,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         me: &me,
         run_id: &run_id,
         job_id: &job_id,
-        recorded,
+        record,
         reporters_enabled: !metadata_only && loaded.invalid.is_none(),
         long_run_implied: args.expected_duration.is_some(),
     };
@@ -354,7 +353,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
 
     let mut long_run_thread: Option<JoinHandle<()>> = None;
     let mut long_run_deferred = false;
-    let supervised = supervise(&mut child, signals, &eff, || match run.fire_long_run() {
+    let end = supervise(&mut child, signals, &eff, || match run.fire_long_run() {
         Ok(task) => long_run_thread = task,
         Err(e) => {
             warn(format_args!(
@@ -421,16 +420,11 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     }
 
     // ----- final record -----
-    let exit = classify_exit(&supervised.status, supervised.timeout_fired);
+    let status = end.status();
     let end_ms = now_ms();
     run.finish(&RunOutcome {
-        status: exit.status,
+        end,
         end_ms,
-        exit_code: exit.exit_code,
-        signal_no: exit.signal_no,
-        timeout_fired: supervised.timeout_fired,
-        interrupted_by: supervised.interrupted_by,
-        start_error: None,
         detached_children: detached,
         stdout: &stdout_meta,
         stderr: &stderr_meta,
@@ -438,18 +432,18 @@ pub fn cmd_run(args: RunArgs) -> i32 {
     let [run_id_field, job_id_field] = run.log_ids();
     oplog.info(
         "run_finished",
-        &format!("job {job_id} finished: {}", exit.status),
+        &format!("job {job_id} finished: {status}"),
         &[
             run_id_field,
             job_id_field,
-            ("status", serde_json::json!(exit.status.as_str())),
-            ("exit_code", serde_json::json!(exit.exit_code)),
+            ("status", serde_json::json!(status.as_str())),
+            ("exit_code", serde_json::json!(end.exit_code())),
         ],
     );
 
     // ----- events + bounded delivery -----
-    if run.can_report() {
-        let mut events_to_send = if exit.status == RunStatus::Success {
+    if run.can_report_result() {
+        let mut events_to_send = if status == RunStatus::Success {
             let recovered = db
                 .last_terminal_status_before(&job_id, start_ms, &run_id)
                 .ok()
@@ -468,7 +462,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         }
         // Interrupted wrappers and unavailable reporter workers enqueue
         // without sending.
-        let enqueue_only = supervised.interrupted_by.is_some() || long_run_deferred;
+        let enqueue_only = end.interrupted_by().is_some() || long_run_deferred;
         run.deliver_events(&events_to_send, enqueue_only, end_ms);
     }
 
@@ -481,7 +475,7 @@ pub fn cmd_run(args: RunArgs) -> i32 {
         let _ = t.join();
     }
 
-    exit.wrapper_exit
+    end.wrapper_exit()
 }
 
 /// State unavailable: still run the child faithfully, observing
@@ -499,8 +493,7 @@ fn run_passthrough(cmd: &[OsString], mode: ExecMode, eff: &Effective) -> i32 {
             return spawn_error_exit_code(&e);
         }
     };
-    let supervised = supervise(&mut child, signals, eff, || {});
-    classify_exit(&supervised.status, supervised.timeout_fired).wrapper_exit
+    supervise(&mut child, signals, eff, || {}).wrapper_exit()
 }
 
 fn missing_cwd(eff: &Effective) -> Option<String> {
@@ -566,11 +559,12 @@ fn signal_name(sig: i32) -> &'static str {
     }
 }
 
-struct Supervised {
-    status: ExitStatus,
-    timeout_fired: bool,
-    /// The signal that interrupted the wrapper itself, if one ended the run.
-    interrupted_by: Option<&'static str>,
+/// Why the wrapper stopped supervising its child.
+enum StopCause {
+    ChildExited,
+    /// This signal interrupted the wrapper itself.
+    Interrupted(&'static str),
+    TimedOut,
 }
 
 /// Wait for the child. The configured timeout and an interruption of the
@@ -582,16 +576,14 @@ fn supervise(
     mut signals: Option<Signals>,
     eff: &Effective,
     mut on_long_run: impl FnMut(),
-) -> Supervised {
+) -> RunEnd<'static> {
     let pgid = child.id() as i32;
     let started = Instant::now();
     let timeout_at = eff.timeout.map(|t| started + t);
     let mut long_run_at = eff.expected_duration.map(|d| started + d);
-    let mut timeout_fired = false;
-    let mut interrupted_by = None;
-    let status = loop {
+    let (cause, status) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break (StopCause::ChildExited, status),
             Ok(None) => {}
             Err(e) => warn(format_args!("waitpid failed: {e}")),
         }
@@ -599,23 +591,19 @@ fn supervise(
         // also bounds CPU use when installing the handlers failed.
         std::thread::sleep(Duration::from_millis(50));
         if let Some(sig) = signals.as_mut().and_then(|s| s.pending().next()) {
-            interrupted_by = Some(signal_name(sig));
-            break term_then_kill(child, pgid, eff.kill_grace);
+            let status = term_then_kill(child, pgid, eff.kill_grace);
+            break (StopCause::Interrupted(signal_name(sig)), status);
         }
         if timeout_at.is_some_and(|t| Instant::now() >= t) {
-            timeout_fired = true;
-            break term_then_kill(child, pgid, eff.kill_grace);
+            let status = term_then_kill(child, pgid, eff.kill_grace);
+            break (StopCause::TimedOut, status);
         }
         if long_run_at.is_some_and(|t| Instant::now() >= t) {
             long_run_at = None;
             on_long_run();
         }
     };
-    Supervised {
-        status,
-        timeout_fired,
-        interrupted_by,
-    }
+    run_end(cause, status)
 }
 
 /// TERM the process group, wait the kill-grace, then KILL the group.
@@ -641,44 +629,22 @@ fn term_then_kill(child: &mut Child, pgid: i32, grace: Duration) -> ExitStatus {
         .unwrap_or_else(|_| ExitStatus::from_raw(libc::SIGKILL))
 }
 
-struct Exit {
-    status: RunStatus,
-    exit_code: Option<i64>,
-    signal_no: Option<i64>,
-    /// What `uatu run` itself exits with.
-    wrapper_exit: i32,
-}
-
-fn classify_exit(status: &ExitStatus, timeout_fired: bool) -> Exit {
+fn run_end(cause: StopCause, status: ExitStatus) -> RunEnd<'static> {
     let signal = status.signal();
-    let signal_no = signal.map(i64::from);
-    if timeout_fired {
-        // Timeout always wins: status `timeout`, exit 124.
-        return Exit {
-            status: RunStatus::Timeout,
-            exit_code: Some(i64::from(EXIT_TIMEOUT)),
-            signal_no,
-            wrapper_exit: EXIT_TIMEOUT,
-        };
-    }
-    if let Some(sig) = signal {
-        return Exit {
-            status: RunStatus::Failure,
-            exit_code: None,
-            signal_no,
-            wrapper_exit: 128 + sig,
-        };
-    }
-    let code = status.code().unwrap_or(EXIT_INTERNAL);
-    Exit {
-        status: if code == 0 {
-            RunStatus::Success
-        } else {
-            RunStatus::Failure
+    let interrupted_by = match cause {
+        StopCause::TimedOut => return RunEnd::TimedOut { signal },
+        StopCause::Interrupted(by) => Some(by),
+        StopCause::ChildExited => None,
+    };
+    match signal {
+        Some(signal) => RunEnd::Killed {
+            signal,
+            interrupted_by,
         },
-        exit_code: Some(i64::from(code)),
-        signal_no: None,
-        wrapper_exit: code,
+        None => RunEnd::Exited {
+            code: status.code().unwrap_or(EXIT_INTERNAL),
+            interrupted_by,
+        },
     }
 }
 
@@ -1050,6 +1016,18 @@ fn pass_on(fd: i32, mut data: &[u8], stop: &AtomicBool) -> Result<(), Lost> {
     Ok(())
 }
 
+/// This run's row, as the wrapper's own writes left it.
+#[derive(Clone, Copy, PartialEq)]
+enum Record {
+    /// Inserted, waiting for the result.
+    Open,
+    /// Holds this run's result, so events about the result may refer to it.
+    Finished,
+    /// Never inserted, or without this run's result. Nothing that depends on
+    /// the row is attempted.
+    Unavailable,
+}
+
 /// One run that has a state directory to be recorded in: what its
 /// bookkeeping and reporting steps share.
 struct Observed<'a> {
@@ -1059,9 +1037,7 @@ struct Observed<'a> {
     me: &'a Liveness,
     run_id: &'a str,
     job_id: &'a str,
-    /// Whether the run row exists and is current. Once a write to it fails,
-    /// nothing that depends on the row (events, deliveries) is attempted.
-    recorded: bool,
+    record: Record,
     /// False in metadata-only mode and under an unusable config file.
     reporters_enabled: bool,
     /// `--expected-duration` on the command line asks for the long_run alert
@@ -1078,14 +1054,15 @@ impl Observed<'_> {
     }
 
     fn record_child_pid(&self, pid: u32) {
-        if self.recorded {
+        if self.record == Record::Open {
             let _ = self.state.db.set_child_pid(self.run_id, i64::from(pid));
         }
     }
 
-    /// Events and deliveries hang off the run row and need a usable config.
-    fn can_report(&self) -> bool {
-        self.reporters_enabled && self.recorded
+    /// Events about the result hang off the finished row and need a usable
+    /// config.
+    fn can_report_result(&self) -> bool {
+        self.reporters_enabled && self.record == Record::Finished
     }
 
     fn reporters_for(&self, event: Event) -> Vec<String> {
@@ -1097,17 +1074,23 @@ impl Observed<'_> {
     }
 
     fn finish(&mut self, outcome: &RunOutcome<'_>) {
-        if !self.recorded {
+        if self.record != Record::Open {
             return;
         }
-        if let Err(e) = self.state.db.finish_run(self.run_id, outcome) {
-            let what = match outcome.status {
-                RunStatus::StartFailed => "start failure",
-                _ => "run result",
-            };
-            warn(format_args!("cannot record {what}: {e}"));
-            self.recorded = false;
-        }
+        let problem = match self.state.db.finish_run(self.run_id, outcome) {
+            Ok(true) => {
+                self.record = Record::Finished;
+                return;
+            }
+            Ok(false) => "its row is gone or already has a result".to_string(),
+            Err(e) => e.to_string(),
+        };
+        let what = match outcome.end {
+            RunEnd::StartFailed { .. } => "start failure",
+            _ => "run result",
+        };
+        warn(format_args!("cannot record {what}: {problem}"));
+        self.record = Record::Unavailable;
     }
 
     /// The child never started: record it and report it as a failure event
@@ -1117,22 +1100,18 @@ impl Observed<'_> {
         self.state
             .oplog
             .error("child_start_failed", msg, &self.log_ids());
+        let end = RunEnd::StartFailed { code, error: msg };
         let end_ms = now_ms();
         let no_output = CaptureMeta::default();
         self.finish(&RunOutcome {
-            status: RunStatus::StartFailed,
+            end,
             end_ms,
-            exit_code: Some(i64::from(code)),
-            signal_no: None,
-            timeout_fired: false,
-            interrupted_by: None,
-            start_error: Some(msg),
             detached_children: false,
             stdout: &no_output,
             stderr: &no_output,
         });
         self.deliver_events(&[Event::Failure], false, end_ms);
-        code
+        end.wrapper_exit()
     }
 
     /// Long-run alert: fires once, mid-run, off the supervisor
@@ -1146,10 +1125,11 @@ impl Observed<'_> {
             &format!("job {} exceeded its expected duration", self.job_id),
             &[("run_id", serde_json::json!(self.run_id))],
         );
-        if self.recorded {
-            let _ = self.state.db.set_long_run_fired(self.run_id);
+        if self.record != Record::Open {
+            return Ok(None);
         }
-        if !self.can_report() {
+        let _ = self.state.db.set_long_run_fired(self.run_id);
+        if !self.reporters_enabled {
             return Ok(None);
         }
         let reporters = self.reporters_for(Event::LongRun);
@@ -1198,7 +1178,7 @@ impl Observed<'_> {
     /// retention stay in inspection/maintenance commands: both can scan
     /// unbounded local state and must not delay a completed cron job.
     fn deliver_events(&self, events_to_send: &[Event], enqueue_only: bool, digest_event_ms: i64) {
-        if !self.can_report() {
+        if !self.can_report_result() {
             return;
         }
         let State { paths, db, oplog } = self.state;
@@ -1320,6 +1300,69 @@ mod tests {
 
     const OUT: &[u8] = b"out:\0\xff\n";
     const ERR: &[u8] = b"err:\0\xfe\n";
+
+    #[test]
+    fn every_ending_has_its_exit_code_and_stored_columns() {
+        use RunStatus::{Failure, StartFailed, Success, Timeout};
+        use StopCause::{ChildExited, Interrupted, TimedOut};
+
+        let ended = |cause, wait_status| run_end(cause, ExitStatus::from_raw(wait_status));
+        let exit = |code: i32| code << 8;
+        let not_started = |code| RunEnd::StartFailed { code, error: "why" };
+        let term = Some("SIGTERM");
+        let hup = Some("SIGHUP");
+        // Wrapper exit code, then status, exit_code, signal_no,
+        // timeout_fired, interrupted_by, start_error.
+        #[rustfmt::skip]
+        let endings = [
+            (ended(ChildExited, exit(0)),              0,   (Success, Some(0), None, false, None, None)),
+            (ended(ChildExited, exit(3)),              3,   (Failure, Some(3), None, false, None, None)),
+            (ended(ChildExited, exit(124)),            124, (Failure, Some(124), None, false, None, None)),
+            (ended(ChildExited, 9),                    137, (Failure, None, Some(9), false, None, None)),
+            (ended(ChildExited, 6 | 0x80),             134, (Failure, None, Some(6), false, None, None)),
+            (ended(Interrupted("SIGTERM"), exit(0)),   0,   (Success, Some(0), None, false, term, None)),
+            (ended(Interrupted("SIGTERM"), exit(3)),   3,   (Failure, Some(3), None, false, term, None)),
+            (ended(Interrupted("SIGHUP"), 15),         143, (Failure, None, Some(15), false, hup, None)),
+            (ended(TimedOut, exit(0)),                 124, (Timeout, Some(124), None, true, None, None)),
+            (ended(TimedOut, exit(3)),                 124, (Timeout, Some(124), None, true, None, None)),
+            (ended(TimedOut, 15),                      124, (Timeout, Some(124), Some(15), true, None, None)),
+            (ended(TimedOut, 9),                       124, (Timeout, Some(124), Some(9), true, None, None)),
+            (not_started(EXIT_INTERNAL),               125, (StartFailed, Some(125), None, false, None, Some("why"))),
+            (not_started(EXIT_NOT_EXECUTABLE),         126, (StartFailed, Some(126), None, false, None, Some("why"))),
+            (not_started(EXIT_NOT_FOUND),              127, (StartFailed, Some(127), None, false, None, Some("why"))),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("uatu.db"), None).unwrap();
+        for (i, (end, wrapper_exit, columns)) in endings.into_iter().enumerate() {
+            let id = format!("R{i}");
+            db.insert_fixture_run(&RunRow::fixture(&id, "j", RunStatus::Active, 100))
+                .unwrap();
+            let finished = db.finish_run(
+                &id,
+                &RunOutcome {
+                    end,
+                    end_ms: 200,
+                    detached_children: false,
+                    stdout: &CaptureMeta::default(),
+                    stderr: &CaptureMeta::default(),
+                },
+            );
+            assert!(finished.unwrap(), "{end:?}");
+            assert_eq!(end.wrapper_exit(), wrapper_exit, "{end:?}");
+            let run = db.get_run(&id).unwrap().unwrap();
+            let stored = (
+                run.status,
+                run.exit_code,
+                run.signal_no,
+                run.timeout_fired,
+                run.interrupted_by.as_deref(),
+                run.start_error.as_deref(),
+            );
+            assert_eq!(stored, columns, "{end:?}");
+            assert_eq!((run.end_ms, run.end_is_detection), (Some(200), false));
+        }
+    }
 
     // Fault selection exists only in the unit-test binary. Running cmd_run in
     // a subprocess isolates signal registrations and captures real raw fds.

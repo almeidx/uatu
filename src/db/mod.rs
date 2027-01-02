@@ -54,6 +54,81 @@ crate::util::string_enum! {
     }
 }
 
+/// What a timed-out run exits with, like GNU timeout(1).
+pub const EXIT_TIMEOUT: i32 = 124;
+
+/// How a run ended, holding only what that ending has. The stored columns
+/// and the wrapper's own exit code all derive from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RunEnd<'a> {
+    /// No child ever ran; `code` is the reserved exit code that says why.
+    StartFailed { code: i32, error: &'a str },
+    /// `interrupted_by` names the signal to the wrapper that made it stop the
+    /// child, here and in `Killed`.
+    Exited {
+        code: i32,
+        interrupted_by: Option<&'a str>,
+    },
+    Killed {
+        signal: i32,
+        interrupted_by: Option<&'a str>,
+    },
+    /// The timeout wins over whatever the child did when it was stopped.
+    TimedOut { signal: Option<i32> },
+}
+
+impl<'a> RunEnd<'a> {
+    pub fn status(&self) -> RunStatus {
+        match self {
+            RunEnd::StartFailed { .. } => RunStatus::StartFailed,
+            RunEnd::Exited { code: 0, .. } => RunStatus::Success,
+            RunEnd::Exited { .. } | RunEnd::Killed { .. } => RunStatus::Failure,
+            RunEnd::TimedOut { .. } => RunStatus::Timeout,
+        }
+    }
+
+    /// What `uatu run` itself exits with.
+    pub fn wrapper_exit(&self) -> i32 {
+        match *self {
+            RunEnd::StartFailed { code, .. } | RunEnd::Exited { code, .. } => code,
+            RunEnd::Killed { signal, .. } => 128 + signal,
+            RunEnd::TimedOut { .. } => EXIT_TIMEOUT,
+        }
+    }
+
+    /// The recorded exit code: a killed child has none.
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            RunEnd::Killed { .. } => None,
+            _ => Some(self.wrapper_exit()),
+        }
+    }
+
+    pub fn signal_no(&self) -> Option<i32> {
+        match *self {
+            RunEnd::Killed { signal, .. } => Some(signal),
+            RunEnd::TimedOut { signal } => signal,
+            RunEnd::StartFailed { .. } | RunEnd::Exited { .. } => None,
+        }
+    }
+
+    pub fn interrupted_by(&self) -> Option<&'a str> {
+        match *self {
+            RunEnd::Exited { interrupted_by, .. } | RunEnd::Killed { interrupted_by, .. } => {
+                interrupted_by
+            }
+            RunEnd::StartFailed { .. } | RunEnd::TimedOut { .. } => None,
+        }
+    }
+
+    pub fn start_error(&self) -> Option<&'a str> {
+        match *self {
+            RunEnd::StartFailed { error, .. } => Some(error),
+            _ => None,
+        }
+    }
+}
+
 macro_rules! sql_string_enum {
     ($name:ident, $what:literal) => {
         impl ToSql for $name {

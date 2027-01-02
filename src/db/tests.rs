@@ -637,6 +637,75 @@ fn prefix_resolution() {
     );
 }
 
+/// Finish `run_id` at `end_ms` with nothing captured.
+fn finish(db: &Db, run_id: &str, end: RunEnd<'_>, end_ms: i64) -> bool {
+    let no_output = CaptureMeta::default();
+    db.finish_run(
+        run_id,
+        &RunOutcome {
+            end,
+            end_ms,
+            detached_children: false,
+            stdout: &no_output,
+            stderr: &no_output,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn result_replaces_a_stale_mark() {
+    let (_d, db) = test_db();
+    db.insert_fixture_run(&RunRow::fixture("R", "j", RunStatus::Active, 100))
+        .unwrap();
+    assert!(db.mark_stale("R", 150).unwrap());
+    let killed = RunEnd::Killed {
+        signal: 9,
+        interrupted_by: None,
+    };
+    assert!(finish(&db, "R", killed, 400));
+
+    let run = db.get_run("R").unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Failure);
+    assert_eq!(run.signal_no, Some(9));
+    assert_eq!(run.end_ms, Some(400));
+    assert!(!run.end_is_detection);
+    assert_eq!(run.child_duration_ms(), Some(300));
+}
+
+#[test]
+fn recorded_result_is_never_overwritten() {
+    let (_d, db) = test_db();
+    let exited = |code| RunEnd::Exited {
+        code,
+        interrupted_by: None,
+    };
+    let ends = [
+        RunEnd::StartFailed {
+            code: 127,
+            error: "not found",
+        },
+        exited(0),
+        exited(3),
+        RunEnd::Killed {
+            signal: 9,
+            interrupted_by: None,
+        },
+        RunEnd::TimedOut { signal: Some(15) },
+    ];
+    for (i, end) in ends.into_iter().enumerate() {
+        let id = format!("R{i}");
+        db.insert_fixture_run(&RunRow::fixture(&id, "j", RunStatus::Active, 100))
+            .unwrap();
+        assert!(finish(&db, &id, end, 200));
+        let first = format!("{:?}", db.get_run(&id).unwrap());
+        assert!(!finish(&db, &id, exited(42), 300), "{end:?}");
+        assert!(!db.mark_stale(&id, 300).unwrap(), "{end:?}");
+        assert_eq!(format!("{:?}", db.get_run(&id).unwrap()), first);
+    }
+    assert!(!finish(&db, "GONE", exited(0), 200), "no such row");
+}
+
 #[test]
 fn recovery_terminal_lookup_ordered_by_start() {
     let (_d, db) = test_db();

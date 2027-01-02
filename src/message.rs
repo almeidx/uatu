@@ -227,7 +227,8 @@ fn common_lines(ctx: &MsgCtx) -> Vec<String> {
     if let Some(d) = run.child_duration_ms() {
         lines.push(format!("duration: {}", format_duration_ms(d)));
     }
-    if ctx.event == Event::Stale {
+    // The result may have arrived while the stale alert was queued.
+    if ctx.event == Event::Stale && run.end_is_detection {
         lines.push(format!(
             "marked stale at: {} (detection time, not actual end)",
             rfc3339(run.end_ms.unwrap_or(run.start_ms))
@@ -560,5 +561,33 @@ recipients = ["o@x"]
         assert!(body.contains("DELAYED NOTIFICATION"));
         assert!(body.contains("2023-11-14T22:14:02Z")); // event time, RFC3339 UTC
         assert!(body.contains("(host local)"));
+    }
+
+    #[test]
+    fn stale_alert_shows_a_detection_time_only_until_the_result_arrives() {
+        let finished = sample_run();
+        let stale = RunRow {
+            status: RunStatus::Stale,
+            exit_code: None,
+            end_is_detection: true,
+            ..sample_run()
+        };
+        let lines = |run| {
+            common_lines(&MsgCtx {
+                run,
+                event: Event::Stale,
+                host: "h",
+                delayed: None,
+                snippets: None,
+                output_files: vec![],
+            })
+            .join("\n")
+        };
+        let detected = "marked stale at: 2023-11-14T22:14:02Z (detection time, not actual end)";
+        assert!(lines(&stale).contains(detected), "{}", lines(&stale));
+        let after = lines(&finished);
+        assert!(after.contains("status: failure (exit code 1)"), "{after}");
+        assert!(after.contains("duration: "), "{after}");
+        assert!(!after.contains("marked stale at"), "{after}");
     }
 }

@@ -139,29 +139,27 @@ mod tests {
         start_ms: i64,
         bytes: u64,
     ) {
-        db.insert_fixture_run(&RunRow::fixture(run_id, job, RunStatus::Success, start_ms))
+        db.insert_fixture_run(&RunRow::fixture(run_id, job, RunStatus::Active, start_ms))
             .unwrap();
         let stdout = CaptureMeta {
             bytes_total: bytes,
             bytes_stored: bytes,
             ..CaptureMeta::default()
         };
-        db.finish_run(
+        let finished = db.finish_run(
             run_id,
             &RunOutcome {
-                status: RunStatus::Success,
+                end: crate::db::RunEnd::Exited {
+                    code: 0,
+                    interrupted_by: None,
+                },
                 end_ms: start_ms + 1_000,
-                exit_code: Some(0),
-                signal_no: None,
-                timeout_fired: false,
-                interrupted_by: None,
-                start_error: None,
                 detached_children: false,
                 stdout: &stdout,
                 stderr: &CaptureMeta::default(),
             },
-        )
-        .unwrap();
+        );
+        assert!(finished.unwrap());
         let dir = paths.run_output_dir(job, run_id);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("stdout.log"), vec![b'x'; bytes as usize]).unwrap();
