@@ -8,10 +8,10 @@ use std::time::Instant;
 
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::deliveries::sql_limit;
+use super::deliveries::{HELD, SETTLED, sql_limit};
 use super::{
-    BUSY_TIMEOUT, Bound, DELIVERY_RETRY_MAX_AGE_MS, Db, DeliveryState, RunStatus, StateError,
-    nonnegative_u64, owner_columns, owner_from_row,
+    BUSY_TIMEOUT, Bound, Claim, DELIVERY_RETRY_MAX_AGE_MS, Db, DeliveryState, RunStatus,
+    Settlement, StateError, nonnegative_u64, owner_columns, owner_from_row,
 };
 use crate::liveness::Liveness;
 
@@ -185,7 +185,7 @@ impl DigestSummary {
     }
 }
 
-/// Runs behind the memberships one owner claimed for a cohort attempt.
+/// Runs behind the memberships one claim took for a cohort attempt.
 /// Parameters `?1..?4`: cohort id, then the owner triple.
 const MEMBER_RUNS_CTE: &str = r#"WITH member_runs AS (
   SELECT r.job_id, r.run_id, r.status, r.start_ms, r.schedule_label,
@@ -373,13 +373,14 @@ ORDER BY next_attempt_ms ASC, id ASC LIMIT ?2"#,
     }
 
     /// Atomically move a due cohort and its queued members to `sending`
-    /// under `owner`. `None` when someone else got there first.
-    pub fn claim_digest_cohort(
+    /// under `owner`. `None` when someone else got there first or it is not
+    /// due.
+    pub fn claim_digest_cohort<'a>(
         &self,
         cohort_id: i64,
-        owner: &Liveness,
+        owner: &'a Liveness,
         now: i64,
-    ) -> Result<Option<DigestCohortRow>, StateError> {
+    ) -> Result<Option<Claim<'a, DigestCohortRow>>, StateError> {
         let (pid, start_ticks, boot_id) = owner_columns(owner);
         let tx = self.conn.unchecked_transaction()?;
         let changed = tx.execute(
@@ -400,22 +401,21 @@ SET state='sending', owner_pid=?2, owner_start_ticks=?3, owner_boot_id=?4
 WHERE digest_cohort_id=?1 AND state='queued'"#,
             params![cohort_id, pid, start_ticks, boot_id],
         )?;
-        let claim = tx.query_row(
+        let row = tx.query_row(
             "SELECT * FROM digest_cohorts WHERE id=?1",
             params![cohort_id],
             DigestCohortRow::from_row,
         )?;
         tx.commit()?;
-        Ok(Some(claim))
+        Ok(Some(Claim { row, owner }))
     }
 
-    /// Aggregate the runs behind the memberships `owner` claimed.
+    /// Aggregate the runs behind the memberships `claim` took.
     pub fn digest_summary(
         &self,
-        cohort_id: i64,
-        owner: &Liveness,
+        claim: &Claim<'_, DigestCohortRow>,
     ) -> Result<DigestSummary, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
+        let (pid, start_ticks, boot_id) = owner_columns(claim.owner);
         let counts = DigestStatusCounts::sql_columns();
 
         let totals_sql = format!(
@@ -425,7 +425,7 @@ FROM member_runs"#
         );
         let mut summary = self.conn.query_row(
             &totals_sql,
-            params![cohort_id, pid, start_ticks, boot_id],
+            params![claim.id, pid, start_ticks, boot_id],
             |row| {
                 Ok(DigestSummary {
                     total_jobs: nonnegative_u64(row.get(0)?),
@@ -457,7 +457,7 @@ LIMIT {DIGEST_MAX_JOB_SUMMARIES}"#
         );
         let mut stmt = self.conn.prepare(&jobs_sql)?;
         summary.job_summaries = stmt
-            .query_map(params![cohort_id, pid, start_ticks, boot_id], |row| {
+            .query_map(params![claim.id, pid, start_ticks, boot_id], |row| {
                 let average_ms: Option<i64> = row.get(2)?;
                 let max_ms: Option<i64> = row.get(3)?;
                 Ok(DigestJobSummary {
@@ -481,15 +481,13 @@ LIMIT {DIGEST_MAX_JOB_SUMMARIES}"#
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         summary.problem_details = self.digest_execution_details(
-            cohort_id,
-            owner,
+            claim,
             "status!='success'",
             "job_id ASC, start_ms DESC, run_id ASC",
             DIGEST_MAX_PROBLEM_DETAILS,
         )?;
         summary.success_details = self.digest_execution_details(
-            cohort_id,
-            owner,
+            claim,
             "status='success'",
             "start_ms DESC, job_id ASC, run_id ASC",
             DIGEST_MAX_SUCCESS_DETAILS,
@@ -499,13 +497,12 @@ LIMIT {DIGEST_MAX_JOB_SUMMARIES}"#
 
     fn digest_execution_details(
         &self,
-        cohort_id: i64,
-        owner: &Liveness,
+        claim: &Claim<'_, DigestCohortRow>,
         predicate: &str,
         order: &str,
         limit: usize,
     ) -> Result<Vec<DigestExecutionDetail>, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
+        let (pid, start_ticks, boot_id) = owner_columns(claim.owner);
         let sql = format!(
             r#"{MEMBER_RUNS_CTE}
 SELECT job_id, run_id, status, start_ms, duration_ms
@@ -515,7 +512,7 @@ ORDER BY {order} LIMIT {limit}"#
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(params![cohort_id, pid, start_ticks, boot_id], |row| {
+            .query_map(params![claim.id, pid, start_ticks, boot_id], |row| {
                 Ok(DigestExecutionDetail {
                     job_id: row.get(0)?,
                     run_id: row.get(1)?,
@@ -528,146 +525,67 @@ ORDER BY {order} LIMIT {limit}"#
         Ok(rows)
     }
 
-    /// Mark a claimed cohort delivered and tombstone members that arrived
-    /// after its membership snapshot. Returns the members delivered; every
-    /// outcome below is a no-op returning 0 unless `owner` still holds the
-    /// cohort.
-    pub fn digest_cohort_delivered(
+    /// Settle a claimed cohort and its members. Returns how many members the
+    /// settlement covered; `None` means `claim` no longer holds the cohort
+    /// and nothing changed.
+    pub fn settle_digest_cohort(
+        &self,
+        claim: &Claim<'_, DigestCohortRow>,
+        settlement: Settlement<'_>,
+    ) -> Result<Option<usize>, StateError> {
+        self.settle_cohort(claim.id, Some(claim.owner), settlement)
+    }
+
+    /// Release a listed `sending` cohort whose owner is dead or incomplete.
+    /// `None`, changing nothing, when the owner lives or the cohort has moved
+    /// on since it was listed.
+    pub fn requeue_orphaned_cohort(
+        &self,
+        listed: &DigestCohortRow,
+        now: i64,
+    ) -> Result<Option<usize>, StateError> {
+        let owner = listed.owner.as_ref();
+        if owner.is_some_and(Liveness::is_alive) {
+            return Ok(None);
+        }
+        self.settle_cohort(listed.id, owner, Settlement::Released { retry_at_ms: now })
+    }
+
+    fn settle_cohort(
         &self,
         cohort_id: i64,
-        owner: &Liveness,
-        now: i64,
-    ) -> Result<usize, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
+        owner: Option<&Liveness>,
+        settlement: Settlement<'_>,
+    ) -> Result<Option<usize>, StateError> {
         let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute(
-            r#"UPDATE digest_cohorts
-SET state='delivered', delivered_ms=?5, attempt_count=attempt_count+1,
-    next_attempt_ms=NULL, last_error=NULL,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE id=?1 AND state='sending'
-  AND owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4"#,
-            params![cohort_id, pid, start_ticks, boot_id, now],
-        )?;
-        if changed == 0 {
-            tx.commit()?;
-            return Ok(0);
+        let cohort = format!(
+            r#"UPDATE digest_cohorts SET {SETTLED}, attempt_count=attempt_count+?6, next_attempt_ms=?7
+WHERE id=?1 AND {HELD}"#
+        );
+        if settlement.apply(&tx, &cohort, cohort_id, owner)? == 0 {
+            return Ok(None);
         }
-        let delivered = tx.execute(
-            r#"UPDATE deliveries
-SET state='delivered', delivered_ms=?5, attempt_count=attempt_count+1,
-    last_error=NULL, owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE digest_cohort_id=?1 AND state='sending'
-  AND owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4"#,
-            params![cohort_id, pid, start_ticks, boot_id, now],
-        )?;
-        tx.execute(
-            r#"UPDATE deliveries
+        // Members that queued up during the attempt share its outcome, except
+        // that a delivered digest did not include them and that no attempt is
+        // counted for them.
+        let members = format!(
+            r#"UPDATE deliveries SET {SETTLED}, attempt_count=attempt_count+?6*(state='sending'),
+  next_attempt_ms=COALESCE(?7, next_attempt_ms)
+WHERE digest_cohort_id=?1 AND state IN ('queued', 'sending')
+  AND (?5!='delivered' OR ({HELD}))"#
+        );
+        let settled = settlement.apply(&tx, &members, cohort_id, owner)?;
+        if let Settlement::Delivered { .. } = settlement {
+            tx.execute(
+                r#"UPDATE deliveries
 SET state='expired', last_error='digest cohort delivered before late membership could be included',
     owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
 WHERE digest_cohort_id=?1 AND state='queued'"#,
-            params![cohort_id],
-        )?;
-        tx.commit()?;
-        Ok(delivered)
-    }
-
-    /// Back to `queued` after a failed attempt, members included.
-    pub fn digest_cohort_queued(
-        &self,
-        cohort_id: i64,
-        owner: &Liveness,
-        next_attempt_ms: i64,
-        error: &str,
-    ) -> Result<usize, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
-        let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute(
-            r#"UPDATE digest_cohorts
-SET state='queued', attempt_count=attempt_count+1, next_attempt_ms=?5,
-    last_error=?6, owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE id=?1 AND state='sending'
-  AND owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4"#,
-            params![cohort_id, pid, start_ticks, boot_id, next_attempt_ms, error],
-        )?;
-        if changed == 0 {
-            tx.commit()?;
-            return Ok(0);
+                params![cohort_id],
+            )?;
         }
-        let members = tx.execute(
-            r#"UPDATE deliveries
-SET attempt_count=attempt_count+CASE WHEN state='sending' THEN 1 ELSE 0 END,
-    state='queued', next_attempt_ms=?2, last_error=?3,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE digest_cohort_id=?1 AND state IN ('queued', 'sending')"#,
-            params![cohort_id, next_attempt_ms, error],
-        )?;
         tx.commit()?;
-        Ok(members)
-    }
-
-    /// Back to `queued` without counting an attempt: the claim ran out of
-    /// budget before sending, or its owner died. Idempotent.
-    pub fn digest_cohort_requeue(
-        &self,
-        cohort_id: i64,
-        owner: &Liveness,
-        next_attempt_ms: i64,
-    ) -> Result<usize, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
-        let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute(
-            r#"UPDATE digest_cohorts
-SET state='queued', next_attempt_ms=?5,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE id=?1 AND state='sending'
-  AND owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4"#,
-            params![cohort_id, pid, start_ticks, boot_id, next_attempt_ms],
-        )?;
-        if changed == 0 {
-            tx.commit()?;
-            return Ok(0);
-        }
-        let members = tx.execute(
-            r#"UPDATE deliveries
-SET state='queued', next_attempt_ms=?2,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE digest_cohort_id=?1 AND state IN ('queued', 'sending')"#,
-            params![cohort_id, next_attempt_ms],
-        )?;
-        tx.commit()?;
-        Ok(members)
-    }
-
-    pub fn digest_cohort_expired(
-        &self,
-        cohort_id: i64,
-        owner: &Liveness,
-        error: &str,
-    ) -> Result<usize, StateError> {
-        let (pid, start_ticks, boot_id) = owner_columns(owner);
-        let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute(
-            r#"UPDATE digest_cohorts
-SET state='expired', next_attempt_ms=NULL, last_error=?5,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE id=?1 AND state='sending'
-  AND owner_pid=?2 AND owner_start_ticks=?3 AND owner_boot_id=?4"#,
-            params![cohort_id, pid, start_ticks, boot_id, error],
-        )?;
-        if changed == 0 {
-            tx.commit()?;
-            return Ok(0);
-        }
-        let members = tx.execute(
-            r#"UPDATE deliveries
-SET state='expired', last_error=?2,
-    owner_pid=NULL, owner_start_ticks=NULL, owner_boot_id=NULL
-WHERE digest_cohort_id=?1 AND state IN ('queued', 'sending')"#,
-            params![cohort_id, error],
-        )?;
-        tx.commit()?;
-        Ok(members)
+        Ok(Some(settled))
     }
 
     /// Cohorts currently claimed by some wrapper: one compact row per

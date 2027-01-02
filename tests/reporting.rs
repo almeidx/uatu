@@ -1233,6 +1233,115 @@ fn orphaned_sending_rows_are_requeued_and_delivered() {
     assert_eq!(state, "delivered");
 }
 
+/// A process with another view of /proc, as in a container, judges a live
+/// sender dead. Simulated by doctoring the owner's boot id during the send.
+#[test]
+fn alert_released_during_its_send_is_not_sent_again() {
+    let server = FakeDiscord::start(vec![Behavior::Hang(Duration::from_secs(2))]);
+    let env = TestEnv::new();
+    env.write_config(&discord_config(&server.url(), r#"["success"]"#));
+    let mut run = env.cmd(&["run", "--", "true"]).spawn().unwrap();
+    assert!(
+        common::wait_until(Duration::from_secs(10), || server.hit_count() == 1),
+        "the alert is being sent"
+    );
+    let sql = env.sql();
+    sql.execute("UPDATE deliveries SET owner_boot_id='dead-boot'", [])
+        .unwrap();
+    env.run_ok(&["history"]);
+    let row = || -> (String, i64) {
+        sql.query_row("SELECT state, attempt_count FROM deliveries", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+    assert_eq!(row(), ("queued".to_string(), 0), "released during the send");
+
+    // The wrapper ends with an opportunistic flush of its own.
+    assert!(run.wait().unwrap().success());
+    env.run_ok(&["flush"]);
+    assert_eq!(server.hit_count(), 1);
+    assert_eq!(row(), ("delivered".to_string(), 1));
+}
+
+/// `history` requeues orphans without the flush lock. Here it lists two, then
+/// stalls in its operational log (a FIFO nobody reads yet) after requeuing the
+/// first, while `flush` requeues and delivers the second.
+#[test]
+fn stalled_inspection_does_not_requeue_what_flush_delivered() {
+    let server = FakeDiscord::start(vec![]);
+    let env = TestEnv::new();
+    let config = discord_config(&server.url(), r#"["failure"]"#);
+    env.write_config(&config);
+    env.run_ok(&["run", "--", "true"]);
+    let sql = env.sql();
+    let now = uatu::util::now_ms();
+    for run_id in ["ORPHAN0000RUN0000000000001", "ORPHAN0000RUN0000000000002"] {
+        common::insert_run_row(&env, run_id, run_id, "failure", now, 1, 1, "dead-boot");
+        sql.execute(
+            r#"INSERT INTO deliveries (run_id, job_id, event, reporter, state, created_ms,
+  owner_pid, owner_start_ticks, owner_boot_id)
+VALUES (?1, ?1, 'failure', 'discord.d', 'sending', ?2, 4194000, 1, 'dead-boot')"#,
+            rusqlite::params![run_id, now],
+        )
+        .unwrap();
+    }
+
+    let fifo = env.dir.path().join("log.fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let stalling = env.dir.path().join("stalling.toml");
+    std::fs::write(
+        &stalling,
+        format!("{config}[log]\npath = \"{}\"\n", fifo.display()),
+    )
+    .unwrap();
+    let mut history = env
+        .cmd_raw(&["history", "--data-dir"])
+        .arg(env.state_dir())
+        .arg("--config")
+        .arg(&stalling)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let in_state = |state: &str| -> i64 {
+        sql.query_row(
+            "SELECT COUNT(*) FROM deliveries WHERE state=?1",
+            [state],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(
+        common::wait_until(Duration::from_secs(10), || in_state("queued") == 1),
+        "history requeued the first orphan"
+    );
+
+    env.run_ok(&["flush"]);
+    assert_eq!(in_state("delivered"), 2);
+    assert_eq!(server.hit_count(), 2, "one alert per run");
+
+    // Opened for reading and writing, a FIFO blocks neither side.
+    let mut log = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    assert!(history.wait().unwrap().success());
+    env.run_ok(&["flush"]);
+    assert_eq!(server.hit_count(), 2, "no alert is sent twice");
+    assert_eq!(in_state("delivered"), 2);
+
+    let mut logged = [0; 4096];
+    let len = std::io::Read::read(&mut log, &mut logged).unwrap();
+    let logged = String::from_utf8_lossy(&logged[..len]);
+    assert_eq!(
+        logged.matches("queue_orphan_requeued").count(),
+        1,
+        "history requeued only the first: {logged}"
+    );
+}
+
 #[test]
 fn reporter_failure_never_changes_child_exit_code() {
     let env = TestEnv::new();

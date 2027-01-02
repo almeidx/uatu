@@ -1,7 +1,8 @@
 //! SQLite state. WAL mode, forward-only migrations via `user_version`.
 //!
 //! - `runs`: run metadata, liveness identity, capture state, retention queries.
-//! - `deliveries`: immediate delivery rows and their state machine.
+//! - `deliveries`: immediate delivery rows, and the claim and settlement types
+//!   that drive them and the cohorts.
 //! - `cohorts`: aggregate-digest cohorts, membership, and SQL aggregation.
 //! - `migrate`: the schema.
 //!
@@ -29,7 +30,7 @@ pub use cohorts::{
     DeliveryDigest, DigestCohortRow, DigestDurationSummary, DigestExecutionDetail,
     DigestJobSummary, DigestLatestExecution, DigestStatusCounts, DigestSummary,
 };
-pub use deliveries::{DeliveryRow, DeliveryState};
+pub use deliveries::{Claim, DeliveryRow, DeliveryState, Settlement};
 pub use runs::{CaptureMeta, RunOutcome, RunRow, RunStart};
 
 pub const SCHEMA_VERSION: i64 = 4;

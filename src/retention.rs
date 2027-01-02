@@ -116,7 +116,9 @@ fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{CaptureMeta, DeliveryDigest, DeliveryState, RunOutcome, RunRow, RunStatus};
+    use crate::db::{
+        CaptureMeta, DeliveryDigest, DeliveryState, RunOutcome, RunRow, RunStatus, Settlement,
+    };
     use crate::liveness::Liveness;
 
     const DAY_MS: i64 = 86_400_000;
@@ -215,8 +217,11 @@ mod tests {
         let delivered = db
             .enqueue_delivery("ROLD", "j", "success", "discord.d", now)
             .unwrap();
-        assert!(db.claim_delivery(delivered, &owner).unwrap());
-        db.delivery_delivered(delivered, now).unwrap();
+        let claim = db.claim_delivery(delivered, &owner, now).unwrap().unwrap();
+        assert!(
+            db.settle_delivery(&claim, Settlement::Delivered { at_ms: now })
+                .unwrap()
+        );
 
         // A run just over 30 days old remains metadata-protected while its
         // monthly digest is queued. Byte-cap pruning may still remove output.
